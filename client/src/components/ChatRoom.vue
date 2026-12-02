@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed } from 'vue';
+import { ref, computed, watch, nextTick } from 'vue';
 import { useSocket } from '../composables/useSocket';
 
 const {
@@ -13,6 +13,8 @@ const {
   messagesByRoom,
   presenceByRoom,
   typingByRoom,
+  lastRemoteMessage,
+  lastPresenceEvent,
   connect,
   disconnect,
   joinRoom,
@@ -25,6 +27,59 @@ const {
 const username = ref('alice');
 const messageText = ref('');
 const isSending = ref(false);
+const politeAnnouncement = ref('');
+const assertiveAnnouncement = ref('');
+
+function announcePolite(text) {
+  politeAnnouncement.value = '';
+  nextTick(() => {
+    politeAnnouncement.value = text;
+  });
+}
+
+function announceAssertive(text) {
+  assertiveAnnouncement.value = '';
+  nextTick(() => {
+    assertiveAnnouncement.value = text;
+  });
+}
+
+watch(status, (newStatus, oldStatus) => {
+  if (newStatus === oldStatus) {
+    return;
+  }
+  if (newStatus === 'connected') {
+    announcePolite(`Connecté au serveur en tant que ${currentUser.value}.`);
+  } else if (newStatus === 'reconnecting') {
+    announcePolite('Connexion perdue, tentative de reconnexion en cours.');
+  } else if (newStatus === 'disconnected' && oldStatus !== 'disconnected') {
+    announcePolite('Déconnecté du serveur.');
+  }
+});
+
+watch(lastRemoteMessage, (msg) => {
+  if (!msg) {
+    return;
+  }
+  announcePolite(`Nouveau message de ${msg.author} dans ${msg.room} : ${msg.text}`);
+});
+
+watch(lastPresenceEvent, (event) => {
+  if (!event) {
+    return;
+  }
+  if (event.type === 'join') {
+    announcePolite(`${event.user} a rejoint le salon ${event.room}.`);
+  } else if (event.type === 'leave') {
+    announcePolite(`${event.user} a quitté le salon ${event.room}.`);
+  }
+});
+
+watch(error, (errMsg) => {
+  if (errMsg) {
+    announceAssertive(errMsg);
+  }
+});
 
 const isConnected = computed(() => status.value === 'connected');
 const activeMessages = computed(() =>
@@ -119,6 +174,13 @@ async function handleSendMessage() {
 
 <template>
   <div class="app-shell">
+    <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+      {{ politeAnnouncement }}
+    </div>
+    <div class="sr-only" role="alert" aria-live="assertive" aria-atomic="true">
+      {{ assertiveAnnouncement }}
+    </div>
+
     <header class="app-header">
       <h1>Salon temps réel (v2)</h1>
       <div class="status-badge" :class="statusClass">
@@ -151,7 +213,7 @@ async function handleSendMessage() {
 
     <div class="workspace">
       <aside class="sidebar">
-        <section class="panel">
+        <nav class="panel" aria-label="Salons de discussion">
           <h2>Salons</h2>
           <ul class="room-list">
             <li v-for="room in availableRooms" :key="room" class="room-row">
@@ -162,25 +224,29 @@ async function handleSendMessage() {
                   active: activeRoom === room,
                   joined: joinedRooms.includes(room),
                 }"
+                :aria-current="activeRoom === room ? 'page' : undefined"
                 :disabled="!isConnected"
                 @click="handleSelectRoom(room)"
               >
-                <span class="room-marker">{{ activeRoom === room ? '●' : '○' }}</span>
+                <span class="room-marker" aria-hidden="true">{{
+                  activeRoom === room ? '●' : '○'
+                }}</span>
                 <span>{{ room }}</span>
               </button>
               <button
                 v-if="isConnected && joinedRooms.includes(room)"
                 type="button"
                 class="leave-btn"
+                :aria-label="`Quitter le salon ${room}`"
                 @click="handleLeaveRoom(room)"
               >
                 Quitter
               </button>
             </li>
           </ul>
-        </section>
+        </nav>
 
-        <section class="panel">
+        <section class="panel" aria-label="Utilisateurs présents">
           <h2>Présents ({{ activePresence.length }})</h2>
           <div v-if="!activeRoom" class="empty-side">Aucun salon actif</div>
           <ul v-else-if="activePresence.length > 0" class="presence-list">
@@ -192,14 +258,14 @@ async function handleSendMessage() {
         </section>
       </aside>
 
-      <section class="chat-panel">
+      <section class="chat-panel" aria-label="Discussion du salon">
         <div class="room-header">
           <h2>
             {{ activeRoom ? `Salon : ${activeRoom}` : 'Aucun salon sélectionné' }}
           </h2>
         </div>
 
-        <div class="messages-list">
+        <div class="messages-list" aria-label="Messages du salon">
           <div v-if="!activeRoom" class="empty-state">
             Connectez-vous et sélectionnez un salon pour discuter.
           </div>
@@ -216,7 +282,7 @@ async function handleSendMessage() {
           </div>
         </div>
 
-        <div class="typing-indicator">
+        <div class="typing-indicator" aria-hidden="true">
           {{ typingLabel }}
         </div>
 
@@ -242,6 +308,18 @@ async function handleSendMessage() {
 </template>
 
 <style scoped>
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .app-shell {
   max-width: 920px;
   margin: 1.5rem auto;

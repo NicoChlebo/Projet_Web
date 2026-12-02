@@ -16,6 +16,8 @@ export function useSocket() {
   const messagesByRoom = reactive({});
   const presenceByRoom = reactive({});
   const typingByRoom = reactive({});
+  const lastRemoteMessage = ref(null);
+  const lastPresenceEvent = ref(null);
 
   let socket = null;
   let lastTypingSentAt = 0;
@@ -39,7 +41,9 @@ export function useSocket() {
     const list = messagesByRoom[message.room];
     if (!list.some((m) => m.id === message.id)) {
       list.push(message);
+      return true;
     }
+    return false;
   }
 
   function clearLocalTypingState(emitStop = true) {
@@ -110,14 +114,42 @@ export function useSocket() {
 
     socket.on('message:new', (message) => {
       if (message?.room) {
-        addMessageToRoom(message);
+        const added = addMessageToRoom(message);
+        if (added && message.author !== currentUser.value) {
+          lastRemoteMessage.value = message;
+        }
       }
     });
 
     socket.on('presence:update', (payload) => {
       if (payload?.room && Array.isArray(payload.users)) {
         ensureRoomState(payload.room);
-        presenceByRoom[payload.room] = payload.users;
+        const previous = presenceByRoom[payload.room];
+        const next = payload.users;
+        if (previous.length > 0 && payload.room === activeRoom.value) {
+          const joined = next.filter(
+            (u) => !previous.includes(u) && u !== currentUser.value
+          );
+          const left = previous.filter(
+            (u) => !next.includes(u) && u !== currentUser.value
+          );
+          if (joined.length > 0) {
+            lastPresenceEvent.value = {
+              room: payload.room,
+              type: 'join',
+              user: joined[0],
+              at: Date.now(),
+            };
+          } else if (left.length > 0) {
+            lastPresenceEvent.value = {
+              room: payload.room,
+              type: 'leave',
+              user: left[0],
+              at: Date.now(),
+            };
+          }
+        }
+        presenceByRoom[payload.room] = next;
       }
     });
 
@@ -285,6 +317,8 @@ export function useSocket() {
     messagesByRoom,
     presenceByRoom,
     typingByRoom,
+    lastRemoteMessage,
+    lastPresenceEvent,
     connect,
     disconnect,
     joinRoom,
