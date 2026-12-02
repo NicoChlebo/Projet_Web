@@ -11,6 +11,12 @@ import { getJwtSecret, signUserToken, verifyUserToken } from './auth.js';
 
 const JWT_SECRET = getJwtSecret();
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
+const ALLOWED_ORIGINS = new Set(
+  (process.env.ALLOWED_ORIGINS ?? 'http://localhost:5173,http://127.0.0.1:5173')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
 
 const app = express();
 const server = http.createServer(app);
@@ -63,6 +69,17 @@ app.post('/api/login', (req, res) => {
 
 const io = new Server(server, {
   maxHttpBufferSize: 16 * 1024,
+  cors: {
+    origin: (origin, callback) => {
+      callback(null, origin === undefined || ALLOWED_ORIGINS.has(origin));
+    },
+    methods: ['GET', 'POST'],
+  },
+  allowRequest: (req, callback) => {
+    const origin = req.headers.origin;
+    const allowed = origin === undefined || ALLOWED_ORIGINS.has(origin);
+    callback(null, allowed);
+  },
 });
 
 let nextId = 1;
