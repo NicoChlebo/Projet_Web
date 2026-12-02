@@ -3,12 +3,11 @@ import http from 'node:http';
 import { Server } from 'socket.io';
 import {
   ALLOWED_ROOMS,
-  validateAuthor,
   validateRoom,
   validateTextMessage,
 } from './validation.js';
 import { verifyCredentials } from './users.js';
-import { getJwtSecret, signUserToken } from './auth.js';
+import { getJwtSecret, signUserToken, verifyUserToken } from './auth.js';
 
 const JWT_SECRET = getJwtSecret();
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
@@ -125,11 +124,13 @@ function clearTyping(room, socket, shouldBroadcast = true) {
 }
 
 io.use((socket, next) => {
-  const res = validateAuthor(socket.handshake.auth?.author);
-  if (!res.valid) {
-    return next(new Error('invalid_author'));
+  const result = verifyUserToken(socket.handshake.auth?.token, JWT_SECRET);
+  if (!result.ok) {
+    return next(new Error(result.error));
   }
-  socket.data.author = res.author;
+  socket.data.user = result.user;
+  socket.data.author = result.user.name;
+  socket.data.expiresAt = result.expiresAt;
   next();
 });
 
