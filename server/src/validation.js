@@ -1,137 +1,57 @@
-export function parseEnvelope(data, isBinary) {
-  if (isBinary) {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 1003,
-      reason: 'Unsupported data: binary frames are not supported',
-    };
-  }
+export const ALLOWED_ROOMS = ['general', 'tech', 'random', 'staff'];
 
-  let text;
-  if (typeof data === 'string') {
-    text = data;
-  } else if (Buffer.isBuffer(data)) {
-    text = data.toString('utf8');
-  } else {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 1002,
-      reason: 'Protocol error: payload must be text',
-    };
+export function validateAuthor(author) {
+  if (typeof author !== 'string') {
+    return { valid: false };
   }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 1002,
-      reason: 'Protocol error: invalid JSON',
-    };
+  const trimmed = author.trim();
+  if (!/^[a-zA-Z0-9_-]{1,30}$/.test(trimmed)) {
+    return { valid: false };
   }
-
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 1002,
-      reason: 'Protocol error: root must be an object',
-    };
-  }
-
-  if (parsed.v !== 1) {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 4001,
-      reason: 'Unsupported protocol version',
-    };
-  }
-
-  if (typeof parsed.type !== 'string' || !parsed.type.trim()) {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 1002,
-      reason: 'Protocol error: missing type',
-    };
-  }
-
-  if (!parsed.payload || typeof parsed.payload !== 'object' || Array.isArray(parsed.payload)) {
-    return {
-      valid: false,
-      fatal: true,
-      closeCode: 1002,
-      reason: 'Protocol error: payload must be an object',
-    };
-  }
-
-  return {
-    valid: true,
-    data: parsed,
-  };
+  return { valid: true, author: trimmed };
 }
 
-export function validateUsername(username) {
-  if (typeof username !== 'string') {
+export function validateRoom(room) {
+  if (typeof room !== 'string' || !ALLOWED_ROOMS.includes(room)) {
     return {
       valid: false,
-      code: 'USERNAME_INVALID',
-      message: "Le nom d'utilisateur doit être une chaîne.",
+      error: {
+        code: 'INVALID_ROOM',
+        message: 'Salon inconnu ou non autorisé.',
+      },
     };
   }
-
-  const trimmed = username.trim();
-  const pattern = /^[a-zA-Z0-9_-]{1,30}$/;
-  if (!pattern.test(trimmed)) {
-    return {
-      valid: false,
-      code: 'USERNAME_INVALID',
-      message: "Nom d'utilisateur invalide (1 à 30 caractères alphanumériques, tirets et underscores).",
-    };
-  }
-
-  return {
-    valid: true,
-    username: trimmed,
-  };
+  return { valid: true, room };
 }
 
 export function validateTextMessage(text) {
   if (typeof text !== 'string') {
     return {
       valid: false,
-      code: 'VALIDATION_ERROR',
-      message: "Le champ 'text' est obligatoire.",
-      details: { field: 'text' },
+      error: {
+        code: 'INVALID_PAYLOAD',
+        message: 'Le contenu du message est obligatoire.',
+      },
     };
   }
-
   const trimmed = text.trim();
   if (trimmed.length === 0) {
     return {
       valid: false,
-      code: 'VALIDATION_ERROR',
-      message: "Le champ 'text' ne peut pas être vide.",
-      details: { field: 'text' },
+      error: {
+        code: 'EMPTY_MESSAGE',
+        message: 'Le message ne peut pas être vide.',
+      },
     };
   }
-
   if (trimmed.length > 2000) {
     return {
       valid: false,
-      code: 'TEXT_TOO_LONG',
-      message: 'Le message ne peut pas dépasser 2 000 caractères.',
-      details: { field: 'text' },
+      error: {
+        code: 'MESSAGE_TOO_LONG',
+        message: 'Le message ne peut pas dépasser 2 000 caractères.',
+      },
     };
   }
-
-  return {
-    valid: true,
-    text: trimmed,
-  };
+  return { valid: true, text: trimmed };
 }

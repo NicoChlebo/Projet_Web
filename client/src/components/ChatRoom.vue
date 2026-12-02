@@ -1,106 +1,92 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue';
-import { useWebSocket } from '../composables/useWebSocket';
+import { ref, computed } from 'vue';
+import { useSocket } from '../composables/useSocket';
 
 const {
   status,
-  closeCode,
-  closeReason,
-  messages,
+  disconnectReason,
   error,
   currentUser,
+  messages,
   connect,
   disconnect,
   sendMessage,
-} = useWebSocket('/api/ws');
+} = useSocket();
 
 const username = ref('alice');
 const messageText = ref('');
+const isSending = ref(false);
 
-const isIdentified = computed(() => status.value === 'identified');
+const isConnected = computed(() => status.value === 'connected');
 
 const statusLabel = computed(() => {
-  if (status.value === 'identified') {
-    return `Connecté (Identifié : ${currentUser.value})`;
-  }
   if (status.value === 'connected') {
-    return 'Connecté (Identification en cours...)';
+    return `Connecté en tant que ${currentUser.value}`;
   }
   if (status.value === 'connecting') {
     return 'Connexion en cours...';
   }
-  if (status.value === 'error') {
-    return 'Erreur de connexion';
+  if (status.value === 'reconnecting') {
+    return 'Reconnexion en cours...';
   }
-  if (closeCode.value !== null) {
-    return `Déconnecté (code ${closeCode.value}${closeReason.value ? ' : ' + closeReason.value : ''})`;
+  if (status.value === 'error') {
+    return 'Connexion refusée';
+  }
+  if (disconnectReason.value) {
+    return `Déconnecté (${disconnectReason.value})`;
   }
   return 'Déconnecté';
 });
 
 const statusClass = computed(() => {
-  if (status.value === 'identified') return 'status-connected';
-  if (status.value === 'connecting' || status.value === 'connected') return 'status-connecting';
+  if (status.value === 'connected') return 'status-connected';
+  if (status.value === 'connecting' || status.value === 'reconnecting') return 'status-connecting';
   return 'status-disconnected';
 });
 
 function handleConnect() {
-  if (username.value.trim()) {
-    connect(username.value.trim());
-  }
+  connect(username.value);
 }
 
-function handleSendMessage() {
-  if (!messageText.value.trim() || !isIdentified.value) {
+async function handleSendMessage() {
+  if (isSending.value) {
     return;
   }
-  const sent = sendMessage(messageText.value.trim());
-  if (sent) {
+  isSending.value = true;
+  const res = await sendMessage(messageText.value);
+  if (res?.ok) {
     messageText.value = '';
   }
+  isSending.value = false;
 }
-
-onMounted(() => {
-  handleConnect();
-});
 </script>
 
 <template>
   <div class="chat-container">
     <header class="chat-header">
-      <h1>Salon temps réel (v1 - WebSocket)</h1>
+      <h1>Salon temps réel (v2 - Socket.IO)</h1>
       <div class="status-badge" :class="statusClass">
         État : <strong>{{ statusLabel }}</strong>
       </div>
     </header>
 
     <div class="user-bar">
-      <div class="user-form">
+      <form class="user-form" @submit.prevent="handleConnect">
         <label for="username-input">Utilisateur :</label>
         <input
           id="username-input"
           v-model="username"
           type="text"
           placeholder="Nom d'utilisateur"
-          :disabled="isIdentified"
+          :disabled="isConnected"
         />
-        <button
-          v-if="!isIdentified"
-          type="button"
-          class="btn-connect"
-          @click="handleConnect"
-        >
+        <button v-if="!isConnected" type="submit" class="btn-connect">
           Se connecter
         </button>
-        <button
-          v-else
-          type="button"
-          class="btn-disconnect"
-          @click="disconnect"
-        >
+        <button v-else type="button" class="btn-disconnect" @click="disconnect">
           Se déconnecter
         </button>
-      </div>
+      </form>
     </div>
 
     <div v-if="error" class="error-banner">
@@ -111,11 +97,7 @@ onMounted(() => {
       <div v-if="messages.length === 0" class="empty-state">
         Aucun message pour le moment.
       </div>
-      <div
-        v-for="msg in messages"
-        :key="msg.id"
-        class="message-item"
-      >
+      <div v-for="msg in messages" :key="msg.id" class="message-item">
         <span class="message-meta">
           <strong>#{{ msg.id }}</strong> [{{ new Date(msg.at).toLocaleTimeString() }}] <em>{{ msg.author }}</em> :
         </span>
@@ -131,11 +113,10 @@ onMounted(() => {
           v-model="messageText"
           type="text"
           placeholder="Tapez votre message..."
-          required
-          :disabled="!isIdentified"
+          :disabled="isSending"
         />
-        <button type="submit" :disabled="!isIdentified || !messageText.trim()">
-          Envoyer
+        <button type="submit" :disabled="isSending">
+          {{ isSending ? 'Envoi...' : 'Envoyer' }}
         </button>
       </div>
     </form>
