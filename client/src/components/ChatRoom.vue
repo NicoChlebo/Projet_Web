@@ -6,6 +6,7 @@ const {
   status,
   disconnectReason,
   error,
+  infoMessage,
   isAuthenticated,
   currentUser,
   availableRooms,
@@ -14,13 +15,16 @@ const {
   messagesByRoom,
   presenceByRoom,
   typingByRoom,
+  outboxByRoom,
   lastRemoteMessage,
   lastPresenceEvent,
+  lastSyncNotice,
   login,
   logout,
   joinRoom,
   leaveRoom,
   sendMessage,
+  dismissFailedMessage,
   notifyTyping,
   stopTyping,
 } = useSocket();
@@ -78,6 +82,12 @@ watch(lastPresenceEvent, (event) => {
   }
 });
 
+watch(lastSyncNotice, (notice) => {
+  if (notice?.text) {
+    announcePolite(notice.text);
+  }
+});
+
 watch(error, (errMsg) => {
   if (errMsg) {
     announceAssertive(errMsg);
@@ -87,6 +97,9 @@ watch(error, (errMsg) => {
 const isConnected = computed(() => status.value === 'connected');
 const activeMessages = computed(() =>
   activeRoom.value ? messagesByRoom[activeRoom.value] || [] : []
+);
+const activeOutbox = computed(() =>
+  activeRoom.value ? outboxByRoom[activeRoom.value] || [] : []
 );
 const activePresence = computed(() =>
   activeRoom.value ? presenceByRoom[activeRoom.value] || [] : []
@@ -186,6 +199,13 @@ async function handleSendMessage() {
   }
   isSending.value = false;
 }
+
+async function handleRetryMessage(item) {
+  if (!activeRoom.value) {
+    return;
+  }
+  await sendMessage(activeRoom.value, item.text, item.clientId);
+}
 </script>
 
 <template>
@@ -216,6 +236,10 @@ async function handleSendMessage() {
 
     <div v-if="error" class="error-banner">
       {{ error }}
+    </div>
+
+    <div v-if="infoMessage" class="info-banner">
+      {{ infoMessage }}
     </div>
 
     <section v-if="!isAuthenticated" class="login-card" aria-label="Connexion">
@@ -320,6 +344,33 @@ async function handleSendMessage() {
               <em>{{ msg.author }}</em> :
             </span>
             <span class="message-text">{{ msg.text }}</span>
+          </div>
+          <div
+            v-for="item in activeOutbox"
+            :key="item.clientId"
+            class="message-item message-pending"
+          >
+            <span class="message-meta">
+              <em>{{ currentUser }}</em>
+              ({{ item.status === 'sending' ? 'envoi en cours…' : 'échec' }}) :
+            </span>
+            <span class="message-text">{{ item.text }}</span>
+            <span v-if="item.status === 'failed'" class="pending-actions">
+              <button
+                type="button"
+                class="retry-btn"
+                @click="handleRetryMessage(item)"
+              >
+                Renvoyer
+              </button>
+              <button
+                type="button"
+                class="dismiss-btn"
+                @click="dismissFailedMessage(activeRoom, item.clientId)"
+              >
+                Supprimer
+              </button>
+            </span>
           </div>
         </div>
 
@@ -481,6 +532,45 @@ async function handleSendMessage() {
   padding: 0.6rem 0.8rem;
   border-radius: 4px;
   margin-bottom: 1rem;
+}
+
+.info-banner {
+  background-color: #d1ecf1;
+  color: #0c5460;
+  padding: 0.6rem 0.8rem;
+  border-radius: 4px;
+  margin-bottom: 1rem;
+}
+
+.message-pending {
+  opacity: 0.8;
+  font-style: italic;
+}
+
+.pending-actions {
+  margin-left: 0.5rem;
+  display: inline-flex;
+  gap: 0.35rem;
+}
+
+.retry-btn {
+  padding: 0.15rem 0.5rem;
+  font-size: 0.78rem;
+  background-color: #0066cc;
+  color: #fff;
+  border: none;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.dismiss-btn {
+  padding: 0.15rem 0.5rem;
+  font-size: 0.78rem;
+  background-color: #fff;
+  color: #666;
+  border: 1px solid #ccc;
+  border-radius: 3px;
+  cursor: pointer;
 }
 
 .workspace {

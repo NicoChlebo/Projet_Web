@@ -1,5 +1,6 @@
 import express from 'express';
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { Server } from 'socket.io';
 import { verifyCredentials } from './users.js';
 import { getJwtSecret, signUserToken, verifyUserToken } from './auth.js';
@@ -34,6 +35,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const MAX_HISTORY = Number(process.env.HISTORY_SIZE) || 50;
 const TYPING_TIMEOUT_MS = 3500;
 const MAX_CONNECTIONS_PER_USER = Number(process.env.MAX_CONNECTIONS_PER_USER) || 5;
+const CLIENT_ID_TTL_MS = 10 * 60 * 1000;
+const MAX_CLIENT_ID_CACHE = 2000;
+const SERVER_INSTANCE_ID = randomUUID();
 
 const messageRateLimiter = createRateLimiter({
   capacity: Number(process.env.RATE_LIMIT_CAPACITY) || 5,
@@ -103,9 +107,28 @@ const io = new Server(server, {
   },
 });
 
-let nextId = 1;
 const histories = new Map(ALL_ROOM_IDS.map((room) => [room, []]));
+const lastIdByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, 0]));
+const evictedUpToByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, 0]));
 const typingByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, new Map()]));
+const recentClientIds = new Map();
+
+function purgeClientIds(now = Date.now()) {
+  for (const [key, entry] of recentClientIds.entries()) {
+    if (entry.expiresAt <= now) {
+      recentClientIds.delete(key);
+    }
+  }
+  while (recentClientIds.size > MAX_CLIENT_ID_CACHE) {
+    const oldestKey = recentClientIds.keys().next().value;
+    recentClientIds.delete(oldestKey);
+  }
+}
+
+const clientIdPurgeTimer = setInterval(() => purgeClientIds(), 60 * 1000);
+if (typeof clientIdPurgeTimer.unref === 'function') {
+  clientIdPurgeTimer.unref();
+}
 
 function getRoomUsers(room, excludeSocketId = null) {
   const channel = roomChannel(room);
@@ -175,6 +198,46 @@ function enforceRateLimit(limiter, userId, socket, reply) {
   return true;
 }
 
+function computeRoomSync(room, afterId, clientServerInstanceId) {
+  const roomHistory = histories.get(room) || [];
+  const lastId = lastIdByRoom.get(room) || 0;
+  const evictedUpTo = evictedUpToByRoom.get(room) || 0;
+
+  if (afterId === undefined) {
+    return {
+      history: [...roomHistory],
+      resynced: false,
+      truncated: false,
+    };
+  }
+
+  const serverRestarted =
+    (clientServerInstanceId !== undefined && clientServerInstanceId !== SERVER_INSTANCE_ID) ||
+    afterId > lastId;
+
+  if (serverRestarted) {
+    return {
+      history: [...roomHistory],
+      resynced: true,
+      truncated: true,
+    };
+  }
+
+  if (evictedUpTo > 0 && afterId < evictedUpTo) {
+    return {
+      history: [...roomHistory],
+      resynced: true,
+      truncated: true,
+    };
+  }
+
+  return {
+    history: roomHistory.filter((m) => m.id > afterId),
+    resynced: false,
+    truncated: false,
+  };
+}
+
 io.use((socket, next) => {
   const result = verifyUserToken(socket.handshake.auth?.token, JWT_SECRET);
   if (!result.ok) {
@@ -193,7 +256,10 @@ io.on('connection', (socket) => {
   const user = socket.data.user;
   const author = user.name;
   socket.join(`user:${user.id}`);
-  socket.emit('rooms:list', { rooms: getAccessibleRooms(user) });
+  socket.emit('rooms:list', {
+    rooms: getAccessibleRooms(user),
+    serverInstanceId: SERVER_INSTANCE_ID,
+  });
 
   socket.on('room:join', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
@@ -212,9 +278,21 @@ io.on('connection', (socket) => {
       const { room } = access;
       const channel = roomChannel(room);
       socket.join(channel);
-      const history = histories.get(room) || [];
+      const sync = computeRoomSync(
+        room,
+        parsed.data.afterId,
+        parsed.data.serverInstanceId
+      );
       const users = getRoomUsers(room);
-      reply({ ok: true, room, history, users });
+      reply({
+        ok: true,
+        room,
+        serverInstanceId: SERVER_INSTANCE_ID,
+        history: sync.history,
+        resynced: sync.resynced,
+        truncated: sync.truncated,
+        users,
+      });
       io.to(channel).emit('presence:update', { room, users });
     } catch {
       reply({
@@ -287,18 +365,42 @@ io.on('connection', (socket) => {
           },
         });
       }
+      const clientId = parsed.data.clientId;
+      if (clientId) {
+        const dedupKey = `${user.id}:${room}:${clientId}`;
+        const existing = recentClientIds.get(dedupKey);
+        if (existing && existing.expiresAt > Date.now()) {
+          return reply({ ok: true, message: existing.message, deduplicated: true });
+        }
+      }
       clearTyping(room, socket, true);
+      const nextId = (lastIdByRoom.get(room) || 0) + 1;
+      lastIdByRoom.set(room, nextId);
       const message = {
-        id: nextId++,
+        id: nextId,
         room,
         author,
         text: parsed.data.text,
         at: new Date().toISOString(),
       };
+      if (clientId) {
+        message.clientId = clientId;
+      }
       const roomHistory = histories.get(room);
       roomHistory.push(message);
-      if (roomHistory.length > MAX_HISTORY) {
-        roomHistory.shift();
+      while (roomHistory.length > MAX_HISTORY) {
+        const evicted = roomHistory.shift();
+        evictedUpToByRoom.set(room, evicted.id);
+      }
+      if (clientId) {
+        const dedupKey = `${user.id}:${room}:${clientId}`;
+        recentClientIds.set(dedupKey, {
+          message,
+          expiresAt: Date.now() + CLIENT_ID_TTL_MS,
+        });
+        if (recentClientIds.size > MAX_CLIENT_ID_CACHE) {
+          purgeClientIds();
+        }
       }
       reply({ ok: true, message });
       io.to(channel).emit('message:new', message);
@@ -396,6 +498,7 @@ io.on('connection', (socket) => {
 });
 
 server.on('close', () => {
+  clearInterval(clientIdPurgeTimer);
   messageRateLimiter.stop();
   controlRateLimiter.stop();
 });

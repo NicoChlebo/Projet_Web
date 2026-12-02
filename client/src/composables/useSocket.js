@@ -4,10 +4,18 @@ import { io } from 'socket.io-client';
 const TYPING_THROTTLE_MS = 2000;
 const TYPING_IDLE_STOP_MS = 2500;
 
+function generateClientId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function useSocket() {
   const status = ref('disconnected');
   const disconnectReason = ref('');
   const error = ref('');
+  const infoMessage = ref('');
   const isAuthenticated = ref(false);
   const currentUser = ref('');
   const userRoles = ref([]);
@@ -17,9 +25,13 @@ export function useSocket() {
   const messagesByRoom = reactive({});
   const presenceByRoom = reactive({});
   const typingByRoom = reactive({});
+  const outboxByRoom = reactive({});
   const lastRemoteMessage = ref(null);
   const lastPresenceEvent = ref(null);
+  const lastSyncNotice = ref(null);
 
+  const maxIdByRoom = {};
+  let serverInstanceId = null;
   let socket = null;
   let authToken = null;
   let lastTypingSentAt = 0;
@@ -36,16 +48,27 @@ export function useSocket() {
     if (!typingByRoom[room]) {
       typingByRoom[room] = [];
     }
+    if (!outboxByRoom[room]) {
+      outboxByRoom[room] = [];
+    }
+  }
+
+  function updateMaxId(room, id) {
+    if (typeof id === 'number' && id > (maxIdByRoom[room] || 0)) {
+      maxIdByRoom[room] = id;
+    }
   }
 
   function addMessageToRoom(message) {
     ensureRoomState(message.room);
     const list = messagesByRoom[message.room];
-    if (!list.some((m) => m.id === message.id)) {
-      list.push(message);
-      return true;
+    if (list.some((m) => m.id === message.id)) {
+      return false;
     }
-    return false;
+    list.push(message);
+    list.sort((a, b) => a.id - b.id);
+    updateMaxId(message.room, message.id);
+    return true;
   }
 
   function clearLocalTypingState(emitStop = true) {
@@ -62,12 +85,16 @@ export function useSocket() {
 
   function resetSessionState() {
     authToken = null;
+    serverInstanceId = null;
     isAuthenticated.value = false;
     currentUser.value = '';
     userRoles.value = [];
     availableRooms.value = [];
     joinedRooms.value = [];
     activeRoom.value = '';
+    for (const key of Object.keys(maxIdByRoom)) {
+      delete maxIdByRoom[key];
+    }
   }
 
   function ensureSocket() {
@@ -94,7 +121,7 @@ export function useSocket() {
           : [activeRoom.value || 'general'];
 
       for (const room of roomsToRejoin) {
-        await joinRoom(room, room === (activeRoom.value || roomsToRejoin[0]));
+        await joinRoom(room, room === (activeRoom.value || roomsToRejoin[0]), true);
       }
     });
 
@@ -207,6 +234,7 @@ export function useSocket() {
 
   async function login(username, password) {
     error.value = '';
+    infoMessage.value = '';
     disconnectReason.value = '';
     try {
       const res = await fetch('/api/login', {
@@ -248,22 +276,58 @@ export function useSocket() {
     resetSessionState();
     status.value = 'disconnected';
     error.value = '';
+    infoMessage.value = '';
   }
 
-  async function joinRoom(room, setActive = true) {
+  async function joinRoom(room, setActive = true, isReconnect = false) {
     if (!socket || !socket.connected) {
       error.value = 'Impossible de rejoindre un salon hors ligne.';
       return { ok: false, error: { code: 'OFFLINE', message: error.value } };
     }
     error.value = '';
+    const payload = { room };
+    const knownMaxId = maxIdByRoom[room];
+    if (isReconnect && typeof knownMaxId === 'number' && knownMaxId > 0) {
+      payload.afterId = knownMaxId;
+      if (serverInstanceId) {
+        payload.serverInstanceId = serverInstanceId;
+      }
+    }
     try {
-      const response = await socket.timeout(5000).emitWithAck('room:join', { room });
+      const response = await socket.timeout(5000).emitWithAck('room:join', payload);
       if (!response?.ok) {
         error.value = response?.error?.message || 'Impossible de rejoindre ce salon.';
         return response;
       }
       ensureRoomState(room);
-      messagesByRoom[room] = Array.isArray(response.history) ? [...response.history] : [];
+      if (response.serverInstanceId) {
+        serverInstanceId = response.serverInstanceId;
+      }
+      const incoming = Array.isArray(response.history) ? response.history : [];
+      if (response.resynced || !isReconnect || knownMaxId === undefined) {
+        messagesByRoom[room] = [...incoming].sort((a, b) => a.id - b.id);
+        maxIdByRoom[room] =
+          messagesByRoom[room].length > 0
+            ? messagesByRoom[room][messagesByRoom[room].length - 1].id
+            : 0;
+        if (response.resynced) {
+          const notice = `Historique du salon ${room} rechargé après une coupure prolongée ou un redémarrage.`;
+          infoMessage.value = notice;
+          lastSyncNotice.value = { room, text: notice, at: Date.now() };
+        }
+      } else {
+        let recovered = 0;
+        for (const msg of incoming) {
+          if (addMessageToRoom(msg)) {
+            recovered += 1;
+          }
+        }
+        if (recovered > 0) {
+          const notice = `${recovered} message${recovered > 1 ? 's' : ''} manqué${recovered > 1 ? 's' : ''} récupéré${recovered > 1 ? 's' : ''} dans ${room}.`;
+          infoMessage.value = notice;
+          lastSyncNotice.value = { room, text: notice, at: Date.now() };
+        }
+      }
       presenceByRoom[room] = Array.isArray(response.users) ? [...response.users] : [];
       if (!joinedRooms.value.includes(room)) {
         joinedRooms.value.push(room);
@@ -309,28 +373,62 @@ export function useSocket() {
     }
   }
 
-  async function sendMessage(room, text) {
+  async function sendMessage(room, text, existingClientId = null) {
+    ensureRoomState(room);
+    const clientId = existingClientId || generateClientId();
+    const outbox = outboxByRoom[room];
+    let pending = outbox.find((item) => item.clientId === clientId);
+
     if (!socket || !socket.connected) {
       error.value = 'Envoi impossible : connexion perdue. Votre texte est conservé.';
-      return { ok: false, error: { code: 'OFFLINE', message: error.value } };
+      return { ok: false, clientId, error: { code: 'OFFLINE', message: error.value } };
     }
+
+    if (!pending) {
+      pending = { clientId, text, status: 'sending', error: '' };
+      outbox.push(pending);
+    } else {
+      pending.status = 'sending';
+      pending.error = '';
+    }
+
     clearLocalTypingState(true);
     error.value = '';
+
     try {
       const response = await socket
         .timeout(5000)
-        .emitWithAck('message:send', { room, text });
+        .emitWithAck('message:send', { room, text, clientId });
       if (!response?.ok) {
-        error.value = response?.error?.message || "Erreur lors de l'envoi du message.";
-        return response;
+        const msg = response?.error?.message || "Erreur lors de l'envoi du message.";
+        error.value = msg;
+        pending.status = 'failed';
+        pending.error = msg;
+        return { ...response, clientId };
+      }
+      const idx = outbox.findIndex((item) => item.clientId === clientId);
+      if (idx !== -1) {
+        outbox.splice(idx, 1);
       }
       if (response.message) {
         addMessageToRoom(response.message);
       }
-      return response;
+      return { ...response, clientId };
     } catch {
-      error.value = 'Aucune réponse du serveur (délai dépassé). Votre texte est conservé.';
-      return { ok: false, error: { code: 'ACK_TIMEOUT', message: error.value } };
+      const msg = 'Aucune réponse du serveur (délai dépassé). Vous pouvez renvoyer sans doublon.';
+      error.value = msg;
+      pending.status = 'failed';
+      pending.error = msg;
+      return { ok: false, clientId, error: { code: 'ACK_TIMEOUT', message: msg } };
+    }
+  }
+
+  function dismissFailedMessage(room, clientId) {
+    ensureRoomState(room);
+    const outbox = outboxByRoom[room];
+    const idx = outbox.findIndex((item) => item.clientId === clientId);
+    if (idx !== -1) {
+      outbox.splice(idx, 1);
     }
   }
 
@@ -373,6 +471,7 @@ export function useSocket() {
     status,
     disconnectReason,
     error,
+    infoMessage,
     isAuthenticated,
     currentUser,
     userRoles,
@@ -382,13 +481,16 @@ export function useSocket() {
     messagesByRoom,
     presenceByRoom,
     typingByRoom,
+    outboxByRoom,
     lastRemoteMessage,
     lastPresenceEvent,
+    lastSyncNotice,
     login,
     logout,
     joinRoom,
     leaveRoom,
     sendMessage,
+    dismissFailedMessage,
     notifyTyping,
     stopTyping,
   };
