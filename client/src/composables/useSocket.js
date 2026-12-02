@@ -1,7 +1,6 @@
 import { ref, reactive, onUnmounted } from 'vue';
 import { io } from 'socket.io-client';
 
-const DEFAULT_ROOMS = ['general', 'tech', 'random', 'staff'];
 const TYPING_THROTTLE_MS = 2000;
 const TYPING_IDLE_STOP_MS = 2500;
 
@@ -9,8 +8,10 @@ export function useSocket() {
   const status = ref('disconnected');
   const disconnectReason = ref('');
   const error = ref('');
+  const isAuthenticated = ref(false);
   const currentUser = ref('');
-  const availableRooms = ref([...DEFAULT_ROOMS]);
+  const userRoles = ref([]);
+  const availableRooms = ref([]);
   const joinedRooms = ref([]);
   const activeRoom = ref('');
   const messagesByRoom = reactive({});
@@ -20,6 +21,7 @@ export function useSocket() {
   const lastPresenceEvent = ref(null);
 
   let socket = null;
+  let authToken = null;
   let lastTypingSentAt = 0;
   let typingRoom = '';
   let typingIdleTimer = null;
@@ -58,6 +60,16 @@ export function useSocket() {
     lastTypingSentAt = 0;
   }
 
+  function resetSessionState() {
+    authToken = null;
+    isAuthenticated.value = false;
+    currentUser.value = '';
+    userRoles.value = [];
+    availableRooms.value = [];
+    joinedRooms.value = [];
+    activeRoom.value = '';
+  }
+
   function ensureSocket() {
     if (socket) {
       return socket;
@@ -68,6 +80,7 @@ export function useSocket() {
       reconnection: true,
       reconnectionDelay: 1000,
       reconnectionDelayMax: 5000,
+      auth: (cb) => cb({ token: authToken, protocolVersion: 2 }),
     });
 
     socket.on('connect', async () => {
@@ -92,22 +105,45 @@ export function useSocket() {
     });
 
     socket.on('connect_error', (err) => {
-      if (err.message === 'invalid_author') {
-        status.value = 'error';
-        error.value = "Nom d'utilisateur invalide (1 à 30 caractères alphanumériques, - ou _).";
+      if (err.message === 'token_expired') {
         socket.disconnect();
-      } else {
-        status.value = 'reconnecting';
-        error.value = 'Serveur injoignable, tentative de reconnexion...';
+        resetSessionState();
+        status.value = 'disconnected';
+        error.value = 'Votre session a expiré. Veuillez vous reconnecter.';
+        return;
       }
+      if (err.message === 'missing_token' || err.message === 'invalid_token') {
+        socket.disconnect();
+        resetSessionState();
+        status.value = 'disconnected';
+        error.value = 'Jeton invalide. Veuillez vous reconnecter.';
+        return;
+      }
+      if (err.description === 403) {
+        socket.disconnect();
+        status.value = 'error';
+        error.value = 'Connexion refusée : origine non autorisée.';
+        return;
+      }
+      if (!authToken) {
+        socket.disconnect();
+        status.value = 'disconnected';
+        return;
+      }
+      status.value = 'reconnecting';
+      error.value = 'Serveur injoignable, tentative de reconnexion...';
     });
 
     socket.io.on('reconnect_attempt', () => {
+      if (!authToken) {
+        socket.disconnect();
+        return;
+      }
       status.value = 'reconnecting';
     });
 
     socket.on('rooms:list', (payload) => {
-      if (Array.isArray(payload?.rooms) && payload.rooms.length > 0) {
+      if (Array.isArray(payload?.rooms)) {
         availableRooms.value = payload.rooms;
       }
     });
@@ -163,29 +199,49 @@ export function useSocket() {
     return socket;
   }
 
-  function connect(author) {
-    const trimmed = String(author ?? '').trim();
-    const s = ensureSocket();
+  async function login(username, password) {
     error.value = '';
     disconnectReason.value = '';
-    currentUser.value = trimmed;
-    s.auth = { author: trimmed, protocolVersion: 2 };
-    status.value = 'connecting';
-    if (s.connected) {
-      s.disconnect();
+    try {
+      const res = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: String(username ?? '').trim(),
+          password: String(password ?? ''),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        error.value = data?.error?.message || 'Identifiants invalides.';
+        return { ok: false, error: error.value };
+      }
+      authToken = data.token;
+      currentUser.value = data.user.name;
+      userRoles.value = Array.isArray(data.user.roles) ? data.user.roles : [];
+      isAuthenticated.value = true;
+
+      const s = ensureSocket();
+      status.value = 'connecting';
+      if (s.connected) {
+        s.disconnect();
+      }
+      s.connect();
+      return { ok: true, user: data.user };
+    } catch {
+      error.value = 'Impossible de joindre le serveur de connexion.';
+      return { ok: false, error: error.value };
     }
-    s.connect();
   }
 
-  function disconnect() {
+  function logout() {
     clearLocalTypingState(true);
     if (socket) {
       socket.disconnect();
-      status.value = 'disconnected';
-      currentUser.value = '';
-      joinedRooms.value = [];
-      activeRoom.value = '';
     }
+    resetSessionState();
+    status.value = 'disconnected';
+    error.value = '';
   }
 
   async function joinRoom(room, setActive = true) {
@@ -304,13 +360,16 @@ export function useSocket() {
       socket.disconnect();
       socket = null;
     }
+    authToken = null;
   });
 
   return {
     status,
     disconnectReason,
     error,
+    isAuthenticated,
     currentUser,
+    userRoles,
     availableRooms,
     joinedRooms,
     activeRoom,
@@ -319,8 +378,8 @@ export function useSocket() {
     typingByRoom,
     lastRemoteMessage,
     lastPresenceEvent,
-    connect,
-    disconnect,
+    login,
+    logout,
     joinRoom,
     leaveRoom,
     sendMessage,

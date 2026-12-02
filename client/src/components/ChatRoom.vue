@@ -6,6 +6,7 @@ const {
   status,
   disconnectReason,
   error,
+  isAuthenticated,
   currentUser,
   availableRooms,
   joinedRooms,
@@ -15,8 +16,8 @@ const {
   typingByRoom,
   lastRemoteMessage,
   lastPresenceEvent,
-  connect,
-  disconnect,
+  login,
+  logout,
   joinRoom,
   leaveRoom,
   sendMessage,
@@ -25,6 +26,8 @@ const {
 } = useSocket();
 
 const username = ref('alice');
+const password = ref('');
+const isLoggingIn = ref(false);
 const messageText = ref('');
 const isSending = ref(false);
 const politeAnnouncement = ref('');
@@ -128,8 +131,21 @@ const statusClass = computed(() => {
   return 'status-disconnected';
 });
 
-function handleConnect() {
-  connect(username.value);
+async function handleLogin() {
+  if (isLoggingIn.value) {
+    return;
+  }
+  isLoggingIn.value = true;
+  const res = await login(username.value, password.value);
+  if (res.ok) {
+    password.value = '';
+  }
+  isLoggingIn.value = false;
+}
+
+function handleLogout() {
+  logout();
+  messageText.value = '';
 }
 
 async function handleSelectRoom(room) {
@@ -182,36 +198,61 @@ async function handleSendMessage() {
     </div>
 
     <header class="app-header">
-      <h1>Salon temps réel (v2)</h1>
-      <div class="status-badge" :class="statusClass">
-        État : <strong>{{ statusLabel }}</strong>
-      </div>
-    </header>
-
-    <div class="user-bar">
-      <form class="user-form" @submit.prevent="handleConnect">
-        <label for="username-input">Utilisateur :</label>
-        <input
-          id="username-input"
-          v-model="username"
-          type="text"
-          placeholder="Nom d'utilisateur"
-          :disabled="isConnected"
-        />
-        <button v-if="!isConnected" type="submit" class="btn-connect">
-          Se connecter
-        </button>
-        <button v-else type="button" class="btn-disconnect" @click="disconnect">
+      <h1>Salon temps réel (v2.5)</h1>
+      <div class="header-right">
+        <div class="status-badge" :class="statusClass">
+          État : <strong>{{ statusLabel }}</strong>
+        </div>
+        <button
+          v-if="isAuthenticated"
+          type="button"
+          class="btn-disconnect"
+          @click="handleLogout"
+        >
           Se déconnecter
         </button>
-      </form>
-    </div>
+      </div>
+    </header>
 
     <div v-if="error" class="error-banner">
       {{ error }}
     </div>
 
-    <div class="workspace">
+    <section v-if="!isAuthenticated" class="login-card" aria-label="Connexion">
+      <h2>Connexion</h2>
+      <form class="login-form" @submit.prevent="handleLogin">
+        <div class="field-group">
+          <label for="username-input">Nom d'utilisateur</label>
+          <input
+            id="username-input"
+            v-model="username"
+            type="text"
+            autocomplete="username"
+            required
+            :disabled="isLoggingIn"
+          />
+        </div>
+        <div class="field-group">
+          <label for="password-input">Mot de passe</label>
+          <input
+            id="password-input"
+            v-model="password"
+            type="password"
+            autocomplete="current-password"
+            required
+            :disabled="isLoggingIn"
+          />
+        </div>
+        <button type="submit" class="btn-connect" :disabled="isLoggingIn">
+          {{ isLoggingIn ? 'Connexion...' : 'Se connecter' }}
+        </button>
+      </form>
+      <p class="demo-hint">
+        Comptes de démonstration : <code>alice</code> (staff) / <code>bob</code> / <code>carol</code>
+      </p>
+    </section>
+
+    <div v-else class="workspace">
       <aside class="sidebar">
         <nav class="panel" aria-label="Salons de discussion">
           <h2>Salons</h2>
@@ -267,7 +308,7 @@ async function handleSendMessage() {
 
         <div class="messages-list" aria-label="Messages du salon">
           <div v-if="!activeRoom" class="empty-state">
-            Connectez-vous et sélectionnez un salon pour discuter.
+            Sélectionnez un salon pour discuter.
           </div>
           <div v-else-if="activeMessages.length === 0" class="empty-state">
             Aucun message dans ce salon.
@@ -337,11 +378,18 @@ async function handleSendMessage() {
   border-bottom: 2px solid #ddd;
   padding-bottom: 0.75rem;
   margin-bottom: 1rem;
+  gap: 0.75rem;
 }
 
 .app-header h1 {
   font-size: 1.3rem;
   margin: 0;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
 }
 
 .status-badge {
@@ -365,32 +413,51 @@ async function handleSendMessage() {
   color: #721c24;
 }
 
-.user-bar {
-  margin-bottom: 1rem;
-  padding: 0.5rem;
-  background-color: #f0f0f0;
-  border-radius: 4px;
+.login-card {
+  max-width: 400px;
+  margin: 2rem auto;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid #ddd;
+  border-radius: 6px;
 }
 
-.user-form {
+.login-card h2 {
+  margin: 0 0 1rem 0;
+  font-size: 1.1rem;
+}
+
+.login-form {
   display: flex;
-  gap: 0.5rem;
-  align-items: center;
+  flex-direction: column;
+  gap: 0.85rem;
 }
 
-.user-form label {
+.field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.field-group label {
   font-weight: 500;
   font-size: 0.9rem;
 }
 
-.user-form input {
-  padding: 0.4rem;
+.field-group input {
+  padding: 0.5rem;
   border: 1px solid #ccc;
   border-radius: 4px;
 }
 
+.demo-hint {
+  margin: 1rem 0 0 0;
+  font-size: 0.82rem;
+  color: #666;
+}
+
 .btn-connect {
-  padding: 0.4rem 0.8rem;
+  padding: 0.5rem 0.9rem;
   background-color: #28a745;
   color: white;
   border: none;
@@ -399,12 +466,13 @@ async function handleSendMessage() {
 }
 
 .btn-disconnect {
-  padding: 0.4rem 0.8rem;
+  padding: 0.35rem 0.75rem;
   background-color: #dc3545;
   color: white;
   border: none;
   border-radius: 4px;
   cursor: pointer;
+  font-size: 0.85rem;
 }
 
 .error-banner {
