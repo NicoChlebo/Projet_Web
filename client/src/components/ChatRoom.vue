@@ -16,15 +16,24 @@ const {
   presenceByRoom,
   typingByRoom,
   outboxByRoom,
+  notesByRoom,
+  noteDraftByRoom,
+  noteDirtyByRoom,
+  noteConflictByRoom,
   lastRemoteMessage,
   lastPresenceEvent,
   lastSyncNotice,
+  lastRemoteNoteUpdate,
   login,
   logout,
   joinRoom,
   leaveRoom,
   sendMessage,
   dismissFailedMessage,
+  saveNote,
+  editNoteDraft,
+  acceptServerNote,
+  applyDraftOverServerNote,
   notifyTyping,
   stopTyping,
 } = useSocket();
@@ -88,6 +97,15 @@ watch(lastSyncNotice, (notice) => {
   }
 });
 
+watch(lastRemoteNoteUpdate, (note) => {
+  if (!note) {
+    return;
+  }
+  announcePolite(
+    `Note partagée du salon ${note.room} mise à jour par ${note.updatedBy} (version ${note.version}).`
+  );
+});
+
 watch(error, (errMsg) => {
   if (errMsg) {
     announceAssertive(errMsg);
@@ -100,6 +118,26 @@ const activeMessages = computed(() =>
 );
 const activeOutbox = computed(() =>
   activeRoom.value ? outboxByRoom[activeRoom.value] || [] : []
+);
+const activeNote = computed(() =>
+  activeRoom.value
+    ? notesByRoom[activeRoom.value] || {
+        room: activeRoom.value,
+        version: 0,
+        text: '',
+        updatedBy: null,
+        updatedAt: null,
+      }
+    : null
+);
+const activeNoteDraft = computed(() =>
+  activeRoom.value ? noteDraftByRoom[activeRoom.value] ?? '' : ''
+);
+const activeNoteDirty = computed(() =>
+  activeRoom.value ? Boolean(noteDirtyByRoom[activeRoom.value]) : false
+);
+const activeNoteConflict = computed(() =>
+  activeRoom.value ? noteConflictByRoom[activeRoom.value] || null : null
 );
 const activePresence = computed(() =>
   activeRoom.value ? presenceByRoom[activeRoom.value] || [] : []
@@ -206,6 +244,20 @@ async function handleRetryMessage(item) {
   }
   await sendMessage(activeRoom.value, item.text, item.clientId);
 }
+
+function handleNoteInput(event) {
+  if (!activeRoom.value) {
+    return;
+  }
+  editNoteDraft(activeRoom.value, event.target.value);
+}
+
+async function handleSaveNote() {
+  if (!activeRoom.value) {
+    return;
+  }
+  await saveNote(activeRoom.value);
+}
 </script>
 
 <template>
@@ -218,7 +270,7 @@ async function handleRetryMessage(item) {
     </div>
 
     <header class="app-header">
-      <h1>Salon temps réel (v2.5)</h1>
+      <h1>Salon temps réel (v3)</h1>
       <div class="header-right">
         <div class="status-badge" :class="statusClass">
           État : <strong>{{ statusLabel }}</strong>
@@ -394,6 +446,65 @@ async function handleRetryMessage(item) {
             </button>
           </div>
         </form>
+
+        <section
+          v-if="activeRoom && activeNote"
+          class="note-section"
+          aria-label="Note partagée du salon"
+        >
+          <div class="note-header">
+            <h3>
+              Note partagée (version {{ activeNote.version
+              }}<span v-if="activeNote.updatedBy"
+                >, modifiée par {{ activeNote.updatedBy }}</span
+              >)
+            </h3>
+            <button
+              type="button"
+              class="note-save-btn"
+              :disabled="!isConnected || !activeNoteDirty || Boolean(activeNoteConflict)"
+              @click="handleSaveNote"
+            >
+              Enregistrer
+            </button>
+          </div>
+
+          <div v-if="activeNoteConflict" class="conflict-banner">
+            <p class="conflict-title">
+              Conflit détecté : la note a été modifiée par
+              <strong>{{ activeNoteConflict.serverNote.updatedBy }}</strong>
+              (version {{ activeNoteConflict.serverNote.version }}). Votre brouillon est conservé.
+            </p>
+            <pre class="conflict-preview">{{ activeNoteConflict.serverNote.text }}</pre>
+            <div class="conflict-actions">
+              <button
+                type="button"
+                class="conflict-btn-secondary"
+                @click="acceptServerNote(activeRoom)"
+              >
+                Reprendre la version du serveur
+              </button>
+              <button
+                type="button"
+                class="conflict-btn-primary"
+                @click="applyDraftOverServerNote(activeRoom)"
+              >
+                Appliquer mon texte par-dessus
+              </button>
+            </div>
+          </div>
+
+          <label for="shared-note-input" class="sr-only">Texte de la note partagée</label>
+          <textarea
+            id="shared-note-input"
+            class="note-textarea"
+            rows="4"
+            placeholder="Rédigez une note partagée pour ce salon..."
+            :value="activeNoteDraft"
+            :disabled="!isConnected"
+            @input="handleNoteInput"
+          />
+        </section>
       </section>
     </div>
   </div>
@@ -757,5 +868,98 @@ async function handleRetryMessage(item) {
 .form-row button:disabled {
   background-color: #99c2ff;
   cursor: not-allowed;
+}
+
+.note-section {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 2px solid #eee;
+}
+
+.note-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 0.5rem;
+}
+
+.note-header h3 {
+  font-size: 0.95rem;
+  margin: 0;
+}
+
+.note-save-btn {
+  padding: 0.3rem 0.75rem;
+  font-size: 0.85rem;
+  background-color: #28a745;
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.note-save-btn:disabled {
+  background-color: #a3d5ae;
+  cursor: not-allowed;
+}
+
+.note-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.5rem;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  font-family: inherit;
+  resize: vertical;
+}
+
+.conflict-banner {
+  background-color: #fff3cd;
+  border: 1px solid #ffeeba;
+  color: #856404;
+  border-radius: 4px;
+  padding: 0.65rem;
+  margin-bottom: 0.6rem;
+}
+
+.conflict-title {
+  margin: 0 0 0.4rem 0;
+  font-size: 0.88rem;
+}
+
+.conflict-preview {
+  margin: 0 0 0.5rem 0;
+  padding: 0.45rem;
+  background: #fff;
+  border: 1px solid #e6dbb9;
+  border-radius: 4px;
+  white-space: pre-wrap;
+  font-size: 0.85rem;
+  color: #333;
+}
+
+.conflict-actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.conflict-btn-primary {
+  padding: 0.35rem 0.7rem;
+  font-size: 0.82rem;
+  background-color: #0066cc;
+  color: #fff;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.conflict-btn-secondary {
+  padding: 0.35rem 0.7rem;
+  font-size: 0.82rem;
+  background-color: #fff;
+  color: #333;
+  border: 1px solid #ccc;
+  border-radius: 4px;
+  cursor: pointer;
 }
 </style>

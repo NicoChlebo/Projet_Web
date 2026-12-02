@@ -15,6 +15,7 @@ import {
   roomJoinSchema,
   roomLeaveSchema,
   typingSchema,
+  noteUpdateSchema,
   parsePayload,
   parseMessagePayload,
 } from './schemas.js';
@@ -108,6 +109,12 @@ const io = new Server(server, {
 });
 
 const histories = new Map(ALL_ROOM_IDS.map((room) => [room, []]));
+const notes = new Map(
+  ALL_ROOM_IDS.map((room) => [
+    room,
+    { room, version: 0, text: '', updatedBy: null, updatedAt: null },
+  ])
+);
 const lastIdByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, 0]));
 const evictedUpToByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, 0]));
 const typingByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, new Map()]));
@@ -292,6 +299,7 @@ io.on('connection', (socket) => {
         resynced: sync.resynced,
         truncated: sync.truncated,
         users,
+        note: { ...notes.get(room) },
       });
       io.to(channel).emit('presence:update', { room, users });
     } catch {
@@ -404,6 +412,60 @@ io.on('connection', (socket) => {
       }
       reply({ ok: true, message });
       io.to(channel).emit('message:new', message);
+    } catch {
+      reply({
+        ok: false,
+        error: { code: 'INTERNAL_ERROR', message: 'Erreur interne du serveur.' },
+      });
+    }
+  });
+
+  socket.on('note:update', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      if (!enforceRateLimit(messageRateLimiter, user.id, socket, reply)) {
+        return;
+      }
+      const parsed = parsePayload(noteUpdateSchema, payload);
+      if (!parsed.ok) {
+        return reply({ ok: false, error: parsed.error });
+      }
+      const access = authorizeRoomAccess(user, parsed.data.room);
+      if (!access.ok) {
+        return reply({ ok: false, error: access.error });
+      }
+      const { room } = access;
+      const channel = roomChannel(room);
+      if (!socket.rooms.has(channel)) {
+        return reply({
+          ok: false,
+          error: {
+            code: 'NOT_IN_ROOM',
+            message: 'Vous devez rejoindre le salon avant de modifier sa note.',
+          },
+        });
+      }
+      const current = notes.get(room);
+      if (parsed.data.baseVersion !== current.version) {
+        return reply({
+          ok: false,
+          error: {
+            code: 'VERSION_CONFLICT',
+            message: 'Conflit de version : la note a été modifiée par quelqu’un d’autre.',
+          },
+          currentNote: { ...current },
+        });
+      }
+      const updated = {
+        room,
+        version: current.version + 1,
+        text: parsed.data.text,
+        updatedBy: author,
+        updatedAt: new Date().toISOString(),
+      };
+      notes.set(room, updated);
+      reply({ ok: true, note: { ...updated } });
+      io.to(channel).emit('note:updated', { ...updated });
     } catch {
       reply({
         ok: false,

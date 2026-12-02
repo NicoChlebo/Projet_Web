@@ -3,6 +3,7 @@ import { io } from 'socket.io-client';
 
 const TYPING_THROTTLE_MS = 2000;
 const TYPING_IDLE_STOP_MS = 2500;
+const NOTE_DEBOUNCE_MS = 800;
 
 function generateClientId() {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -26,11 +27,17 @@ export function useSocket() {
   const presenceByRoom = reactive({});
   const typingByRoom = reactive({});
   const outboxByRoom = reactive({});
+  const notesByRoom = reactive({});
+  const noteDraftByRoom = reactive({});
+  const noteDirtyByRoom = reactive({});
+  const noteConflictByRoom = reactive({});
   const lastRemoteMessage = ref(null);
   const lastPresenceEvent = ref(null);
   const lastSyncNotice = ref(null);
+  const lastRemoteNoteUpdate = ref(null);
 
   const maxIdByRoom = {};
+  const noteSaveTimers = {};
   let serverInstanceId = null;
   let socket = null;
   let authToken = null;
@@ -50,6 +57,21 @@ export function useSocket() {
     }
     if (!outboxByRoom[room]) {
       outboxByRoom[room] = [];
+    }
+    if (!notesByRoom[room]) {
+      notesByRoom[room] = {
+        room,
+        version: 0,
+        text: '',
+        updatedBy: null,
+        updatedAt: null,
+      };
+    }
+    if (noteDraftByRoom[room] === undefined) {
+      noteDraftByRoom[room] = '';
+    }
+    if (noteDirtyByRoom[room] === undefined) {
+      noteDirtyByRoom[room] = false;
     }
   }
 
@@ -71,6 +93,35 @@ export function useSocket() {
     return true;
   }
 
+  function applyIncomingNote(note, fromBroadcast = false) {
+    if (!note?.room) {
+      return;
+    }
+    const room = note.room;
+    ensureRoomState(room);
+    const previous = notesByRoom[room];
+    const isNewVersion =
+      note.version !== previous.version || note.text !== previous.text;
+    notesByRoom[room] = { ...note };
+
+    if (noteDirtyByRoom[room] && noteDraftByRoom[room] !== note.text) {
+      noteConflictByRoom[room] = { serverNote: { ...note } };
+    } else {
+      noteDraftByRoom[room] = note.text;
+      noteDirtyByRoom[room] = false;
+      delete noteConflictByRoom[room];
+    }
+
+    if (
+      fromBroadcast &&
+      isNewVersion &&
+      note.updatedBy &&
+      note.updatedBy !== currentUser.value
+    ) {
+      lastRemoteNoteUpdate.value = { ...note, receivedAt: Date.now() };
+    }
+  }
+
   function clearLocalTypingState(emitStop = true) {
     if (typingIdleTimer) {
       clearTimeout(typingIdleTimer);
@@ -83,7 +134,15 @@ export function useSocket() {
     lastTypingSentAt = 0;
   }
 
+  function clearAllNoteTimers() {
+    for (const room of Object.keys(noteSaveTimers)) {
+      clearTimeout(noteSaveTimers[room]);
+      delete noteSaveTimers[room];
+    }
+  }
+
   function resetSessionState() {
+    clearAllNoteTimers();
     authToken = null;
     serverInstanceId = null;
     isAuthenticated.value = false;
@@ -188,6 +247,10 @@ export function useSocket() {
           lastRemoteMessage.value = message;
         }
       }
+    });
+
+    socket.on('note:updated', (note) => {
+      applyIncomingNote(note, true);
     });
 
     socket.on('presence:update', (payload) => {
@@ -328,6 +391,9 @@ export function useSocket() {
           lastSyncNotice.value = { room, text: notice, at: Date.now() };
         }
       }
+      if (response.note) {
+        applyIncomingNote(response.note, false);
+      }
       presenceByRoom[room] = Array.isArray(response.users) ? [...response.users] : [];
       if (!joinedRooms.value.includes(room)) {
         joinedRooms.value.push(room);
@@ -432,6 +498,85 @@ export function useSocket() {
     }
   }
 
+  async function saveNote(room, textOverride = null, baseVersionOverride = null) {
+    ensureRoomState(room);
+    if (noteSaveTimers[room]) {
+      clearTimeout(noteSaveTimers[room]);
+      delete noteSaveTimers[room];
+    }
+    if (!socket || !socket.connected) {
+      error.value = 'Enregistrement de la note impossible hors ligne. Votre brouillon est conservé.';
+      return { ok: false, error: { code: 'OFFLINE', message: error.value } };
+    }
+    const text = textOverride !== null ? textOverride : noteDraftByRoom[room];
+    const baseVersion =
+      baseVersionOverride !== null
+        ? baseVersionOverride
+        : notesByRoom[room].version;
+    error.value = '';
+    try {
+      const response = await socket
+        .timeout(5000)
+        .emitWithAck('note:update', { room, baseVersion, text });
+      if (!response?.ok) {
+        if (response?.error?.code === 'VERSION_CONFLICT' && response.currentNote) {
+          notesByRoom[room] = { ...response.currentNote };
+          noteConflictByRoom[room] = { serverNote: { ...response.currentNote } };
+          error.value = response.error.message;
+        } else {
+          error.value = response?.error?.message || 'Erreur lors de la sauvegarde de la note.';
+        }
+        return response;
+      }
+      if (response.note) {
+        notesByRoom[room] = { ...response.note };
+        noteDraftByRoom[room] = response.note.text;
+        noteDirtyByRoom[room] = false;
+        delete noteConflictByRoom[room];
+      }
+      return response;
+    } catch {
+      error.value = 'Délai dépassé lors de la sauvegarde de la note. Votre brouillon est conservé.';
+      return { ok: false, error: { code: 'ACK_TIMEOUT', message: error.value } };
+    }
+  }
+
+  function editNoteDraft(room, newText) {
+    ensureRoomState(room);
+    noteDraftByRoom[room] = newText;
+    noteDirtyByRoom[room] = newText !== notesByRoom[room].text;
+    if (noteSaveTimers[room]) {
+      clearTimeout(noteSaveTimers[room]);
+    }
+    if (!noteConflictByRoom[room] && noteDirtyByRoom[room]) {
+      noteSaveTimers[room] = setTimeout(() => {
+        saveNote(room);
+      }, NOTE_DEBOUNCE_MS);
+    }
+  }
+
+  function acceptServerNote(room) {
+    ensureRoomState(room);
+    if (noteSaveTimers[room]) {
+      clearTimeout(noteSaveTimers[room]);
+      delete noteSaveTimers[room];
+    }
+    const serverNote = noteConflictByRoom[room]?.serverNote || notesByRoom[room];
+    notesByRoom[room] = { ...serverNote };
+    noteDraftByRoom[room] = serverNote.text;
+    noteDirtyByRoom[room] = false;
+    delete noteConflictByRoom[room];
+    error.value = '';
+  }
+
+  async function applyDraftOverServerNote(room) {
+    ensureRoomState(room);
+    const serverNote = noteConflictByRoom[room]?.serverNote || notesByRoom[room];
+    const draft = noteDraftByRoom[room];
+    delete noteConflictByRoom[room];
+    return saveNote(room, draft, serverNote.version);
+  }
+
   function notifyTyping(room) {
     if (!socket || !socket.connected || !room) {
       return;
@@ -458,6 +603,7 @@ export function useSocket() {
   }
 
   onUnmounted(() => {
+    clearAllNoteTimers();
     clearLocalTypingState(true);
     if (socket) {
       socket.removeAllListeners();
@@ -482,15 +628,24 @@ export function useSocket() {
     presenceByRoom,
     typingByRoom,
     outboxByRoom,
+    notesByRoom,
+    noteDraftByRoom,
+    noteDirtyByRoom,
+    noteConflictByRoom,
     lastRemoteMessage,
     lastPresenceEvent,
     lastSyncNotice,
+    lastRemoteNoteUpdate,
     login,
     logout,
     joinRoom,
     leaveRoom,
     sendMessage,
     dismissFailedMessage,
+    saveNote,
+    editNoteDraft,
+    acceptServerNote,
+    applyDraftOverServerNote,
     notifyTyping,
     stopTyping,
   };
