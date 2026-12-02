@@ -208,3 +208,23 @@ Lors de l'implémentation de la v2 (Séance 6), le contrat défini ci-dessus a �
 - **Expiration de la saisie côté serveur** : lorsque le minuteur serveur de `3 500 ms` expire sans nouveau `typing:start`, la mise à jour `typing:update` est diffusée à `io.to('room:' + room)` (en mode `volatile`) pour garantir le nettoyage chez tous les membres restants.
 - **Annonces d'accessibilité (`aria-live`)** : le client expose deux régions persistantes dès le montage initial (`aria-live="polite"` pour l'état de connexion, les messages entrants d'autres utilisateurs et les arrivées/départs du salon actif ; `aria-live="assertive"` pour les erreurs). L'indicateur de saisie porte `aria-hidden="true"` afin de ne jamais saturer le lecteur d'écran.
 
+---
+
+## 10. Authentification HTTP et jeton JWT (v2.5)
+
+### 10.1. Route `POST /api/login`
+- **Comptes de démonstration** (mots de passe hachés en `scrypt` avec sel dans `server/src/users.js`) : `alice` (rôle `staff`), `bob`, `carol`.
+- **Requête** : `Content-Type: application/json`, corps `{ "username": "alice", "password": "..." }`.
+- **Réponses** :
+  - `200 OK` : `{ "token": "<jwt>", "user": { "id": "u-alice", "name": "alice", "roles": ["staff"] }, "expiresIn": "15m" }`
+  - `400 Bad Request` : `{ "error": { "code": "invalid_json" | "invalid_payload", "message": "..." } }` (JSON malformé ou champs manquants / non-chaînes)
+  - `401 Unauthorized` : `{ "error": { "code": "invalid_credentials", "message": "Identifiants invalides." } }` (réponse volontairement identique pour nom inconnu ou mot de passe faux afin d'éviter l'énumération des comptes)
+
+### 10.2. Format du jeton et secret
+- **Algorithme imposé côté serveur** : `HS256` (`algorithms: ['HS256']`, rejet de `alg: none`).
+- **Revendications incluses** : `sub` (identifiant utilisateur), `name` (nom d'affichage), `roles` (tableau des rôles), `iat` et `exp` (durée de vie par défaut `15m`, configurable par `JWT_EXPIRES_IN`). Aucun mot de passe ni secret n'est placé dans le jeton.
+- **Secret de signature** : fourni obligatoirement par la variable d'environnement `JWT_SECRET` ($\ge 32$ caractères). En son absence, le serveur refuse de démarrer.
+- **Handshake Socket.IO** : le client transmet `{ token }` via une fonction `auth: (cb) => cb({ token: currentToken() })`. Codes d'erreur `connect_error` renvoyés par `io.use()` : `missing_token`, `token_expired`, `invalid_token`.
+- **Contrôle d'origine** : liste blanche `ALLOWED_ORIGINS` (défaut `http://localhost:5173,http://127.0.0.1:5173`) vérifiée via `allowRequest` (couvre WebSocket et long polling) et `cors`.
+
+

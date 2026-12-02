@@ -7,12 +7,60 @@ import {
   validateRoom,
   validateTextMessage,
 } from './validation.js';
+import { verifyCredentials } from './users.js';
+import { getJwtSecret, signUserToken } from './auth.js';
+
+const JWT_SECRET = getJwtSecret();
+const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
 
 const app = express();
 const server = http.createServer(app);
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_HISTORY = 50;
 const TYPING_TIMEOUT_MS = 3500;
+
+app.use(express.json({ limit: '4kb' }));
+
+app.use((err, req, res, next) => {
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({
+      error: { code: 'invalid_json', message: 'Corps JSON invalide.' },
+    });
+  }
+  next(err);
+});
+
+app.post('/api/login', (req, res) => {
+  const { username, password } = req.body && typeof req.body === 'object' ? req.body : {};
+  if (
+    typeof username !== 'string' ||
+    typeof password !== 'string' ||
+    username.trim().length === 0 ||
+    password.length === 0
+  ) {
+    return res.status(400).json({
+      error: {
+        code: 'invalid_payload',
+        message: 'Nom d’utilisateur et mot de passe requis.',
+      },
+    });
+  }
+  const user = verifyCredentials(username, password);
+  if (!user) {
+    return res.status(401).json({
+      error: {
+        code: 'invalid_credentials',
+        message: 'Identifiants invalides.',
+      },
+    });
+  }
+  const token = signUserToken(user, JWT_SECRET, JWT_EXPIRES_IN);
+  return res.status(200).json({
+    token,
+    user,
+    expiresIn: JWT_EXPIRES_IN,
+  });
+});
 
 const io = new Server(server, {
   maxHttpBufferSize: 16 * 1024,
