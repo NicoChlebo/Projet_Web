@@ -1,13 +1,15 @@
 import express from 'express';
 import http from 'node:http';
 import { Server } from 'socket.io';
-import {
-  ALLOWED_ROOMS,
-  validateRoom,
-  validateTextMessage,
-} from './validation.js';
+import { validateTextMessage } from './validation.js';
 import { verifyCredentials } from './users.js';
 import { getJwtSecret, signUserToken, verifyUserToken } from './auth.js';
+import {
+  ALL_ROOM_IDS,
+  roomChannel,
+  authorizeRoomAccess,
+  getAccessibleRooms,
+} from './rooms.js';
 
 const JWT_SECRET = getJwtSecret();
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
@@ -21,7 +23,7 @@ const ALLOWED_ORIGINS = new Set(
 const app = express();
 const server = http.createServer(app);
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_HISTORY = 50;
+const MAX_HISTORY = Number(process.env.HISTORY_SIZE) || 50;
 const TYPING_TIMEOUT_MS = 3500;
 
 app.use(express.json({ limit: '4kb' }));
@@ -83,12 +85,8 @@ const io = new Server(server, {
 });
 
 let nextId = 1;
-const histories = new Map(ALLOWED_ROOMS.map((room) => [room, []]));
-const typingByRoom = new Map(ALLOWED_ROOMS.map((room) => [room, new Map()]));
-
-function roomChannel(room) {
-  return `room:${room}`;
-}
+const histories = new Map(ALL_ROOM_IDS.map((room) => [room, []]));
+const typingByRoom = new Map(ALL_ROOM_IDS.map((room) => [room, new Map()]));
 
 function getRoomUsers(room, excludeSocketId = null) {
   const channel = roomChannel(room);
@@ -152,18 +150,19 @@ io.use((socket, next) => {
 });
 
 io.on('connection', (socket) => {
-  const author = socket.data.author;
-  socket.join(`user:${author}`);
-  socket.emit('rooms:list', { rooms: ALLOWED_ROOMS });
+  const user = socket.data.user;
+  const author = user.name;
+  socket.join(`user:${user.id}`);
+  socket.emit('rooms:list', { rooms: getAccessibleRooms(user) });
 
   socket.on('room:join', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      const roomRes = validateRoom(payload?.room);
-      if (!roomRes.valid) {
-        return reply({ ok: false, error: roomRes.error });
+      const access = authorizeRoomAccess(user, payload?.room);
+      if (!access.ok) {
+        return reply({ ok: false, error: access.error });
       }
-      const { room } = roomRes;
+      const { room } = access;
       const channel = roomChannel(room);
       socket.join(channel);
       const history = histories.get(room) || [];
@@ -181,11 +180,11 @@ io.on('connection', (socket) => {
   socket.on('room:leave', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      const roomRes = validateRoom(payload?.room);
-      if (!roomRes.valid) {
-        return reply({ ok: false, error: roomRes.error });
+      const access = authorizeRoomAccess(user, payload?.room);
+      if (!access.ok) {
+        return reply({ ok: false, error: access.error });
       }
-      const { room } = roomRes;
+      const { room } = access;
       const channel = roomChannel(room);
       if (!socket.rooms.has(channel)) {
         return reply({
@@ -212,11 +211,11 @@ io.on('connection', (socket) => {
   socket.on('message:send', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      const roomRes = validateRoom(payload?.room);
-      if (!roomRes.valid) {
-        return reply({ ok: false, error: roomRes.error });
+      const access = authorizeRoomAccess(user, payload?.room);
+      if (!access.ok) {
+        return reply({ ok: false, error: access.error });
       }
-      const { room } = roomRes;
+      const { room } = access;
       const channel = roomChannel(room);
       if (!socket.rooms.has(channel)) {
         return reply({
@@ -256,11 +255,11 @@ io.on('connection', (socket) => {
 
   socket.on('typing:start', (payload) => {
     try {
-      const roomRes = validateRoom(payload?.room);
-      if (!roomRes.valid) {
+      const access = authorizeRoomAccess(user, payload?.room);
+      if (!access.ok) {
         return;
       }
-      const { room } = roomRes;
+      const { room } = access;
       const channel = roomChannel(room);
       if (!socket.rooms.has(channel)) {
         return;
@@ -287,11 +286,11 @@ io.on('connection', (socket) => {
 
   socket.on('typing:stop', (payload) => {
     try {
-      const roomRes = validateRoom(payload?.room);
-      if (!roomRes.valid) {
+      const access = authorizeRoomAccess(user, payload?.room);
+      if (!access.ok) {
         return;
       }
-      const { room } = roomRes;
+      const { room } = access;
       const channel = roomChannel(room);
       if (!socket.rooms.has(channel)) {
         return;
