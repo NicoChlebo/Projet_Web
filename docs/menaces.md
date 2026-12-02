@@ -42,11 +42,18 @@ Conformément au cahier des charges (section 2.7) :
 
 ---
 
-## 4. Préparation de la séance 8 (pistes de solution)
+## 4. Suivi de mise en œuvre (bilan v2.5 et v3)
 
-- **Autorisation par salon** : centraliser les droits dans un module `rooms.js` (`canAccessRoom(user, roomId)`, refus par défaut) ; le salon `staff` exige le rôle `staff` issu du JWT (jamais du client), et `rooms:list` n'expose que les salons accessibles.
-- **Validation par schéma** : définir un schéma **Zod** pour chaque événement entrant dans `schemas.js` et n'utiliser que `parsed.data` sans jamais renvoyer les erreurs brutes du validateur au client.
-- **Limitation de débit et de connexions** : appliquer un *token bucket* indexé par `user.id` (tous onglets confondus) avant la validation, purgé périodiquement, ainsi qu'un compteur de connexions actives par utilisateur.
-- **Reprise des messages manqués** : enrichir `room:join` avec `{ room, afterId, serverInstanceId }` ; le serveur renvoie les messages d'ID supérieur à `afterId`, ou signale un trou / redémarrage (`resynced: true`) pour recharger l'historique borné.
-- **Idempotence** : faire générer un `clientId` (UUID) par message côté client (réutilisé en cas de renvoi) et mémoriser côté serveur les `clientId` récents par `(userId, room)` pour retourner le message existant sans republication.
-- **Note partagée** : conserver `{ room, version, text, updatedBy, updatedAt }` par salon et contrôler `baseVersion === note.version` de façon synchrone dans `note:update`, en renvoyant `VERSION_CONFLICT` avec la note courante si périmée.
+### Menaces traitées et vérifiées en Séance 7 (`v2.5`) et Séance 8 (`v3`)
+- **M1 & M11 (Identité, JWT, secret, hachage)** : traitées dans `server/src/users.js`, `server/src/auth.js` et `io.use()` ; prouvées par `scripts/check-v2.5.js` (refus sans `JWT_SECRET`, `401` uniforme, rejet de `missing_token`, `invalid_token`, `token_expired`, mauvais secret et `alg: none`, `author` forgé ignoré).
+- **M3 (Contrôle d'origine / CSWSH)** : traitée par `allowRequest` + `cors` sur `ALLOWED_ORIGINS` ; prouvée par `scripts/check-v2.5.js` (origine `https://evil.example` refusée en long polling `403` et en WebSocket direct).
+- **M2 (Autorisation par salon)** : traitée de façon centralisée dans `server/src/rooms.js` (`canAccessRoom` / `authorizeRoomAccess`, refus par défaut) ; prouvée par `scripts/check-v3.js` (`STAGE=1` : `bob` ne voit pas `staff` et reçoit `FORBIDDEN` sur `room:join` et `message:send`, noms arbitraires rejetés).
+- **M4 (Validation par schéma)** : traitée dans `server/src/schemas.js` (schémas Zod sur `POST /api/login` et sur 100 % des événements entrants, sans fuite de détails Zod) ; prouvée par `scripts/check-v3.js` (`STAGE=2`).
+- **M5 & M6 (Saturation débit et connexions)** : traitées dans `server/src/rateLimit.js` (token bucket par `user.id` tous onglets confondus, appliqué avant validation et purgé périodiquement ; `MAX_CONNECTIONS_PER_USER`) ; prouvées par `scripts/check-v3.js` (`STAGE=2` : `RATE_LIMITED`, déconnexion après abus prolongé, `too_many_connections`).
+- **M7 (XSS)** : couverte côté client par l'échappement natif Vue `{{ }}`, zéro `v-html`/`innerHTML`, et stockage du JWT uniquement en mémoire vive.
+- **M8 & M9 (Reprise après coupure et idempotence)** : traitées dans `server/src/index.js` (`afterId`, `serverInstanceId`, `HISTORY_SIZE`, `recentClientIds` par `(userId, room, clientId)`) et `useSocket.js` ; prouvées par `scripts/check-v3.js` (`STAGE=3` avec `HISTORY_SIZE=10`).
+- **M10 (Concurrence sur la note partagée)** : traitée par versionnage optimiste synchrone (`baseVersion` / `VERSION_CONFLICT` + conservation du brouillon client) ; prouvée par `scripts/check-v3.js` (`STAGE=4`).
+
+### Menaces restantes (échéance Séance 9)
+- **M12 (Multi-instances et état partagé)** : l'ensemble de l'état applicatif (historiques, notes, compteurs, seaux de débit, `clientId`, connexions par utilisateur) réside encore dans la mémoire d'un seul processus Node.js. Traitée en **Séance 9** via Redis et `@socket.io/redis-adapter` (détails dans `docs/notes-v3.md`).
+

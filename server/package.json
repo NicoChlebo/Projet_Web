@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
-    "test": "node ../scripts/check-v2.js"
+    "test": "node ../scripts/check-v3.js"
   },
   "dependencies": {
     "express": "^4.21.2",

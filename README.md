@@ -1,4 +1,4 @@
-# Salon Temps Réel — Version v2 (Socket.IO)
+# Salon Temps Réel — Version v3 (Sécurisation, Reprise et Note partagée)
 
 Application de discussion et de travail collaboratif en temps réel développée dans le cadre du module **Web Temps Réel**.
 
@@ -9,12 +9,25 @@ Application de discussion et de travail collaboratif en temps réel développée
 - npm
 
 ### 1. Démarrer le serveur (Port 3000)
+Le serveur exige la variable d'environnement `JWT_SECRET` (au moins 32 caractères) :
+
 ```bash
 cd server
 npm install
+JWT_SECRET="dev-super-secret-key-at-least-32-chars-long" npm run dev
+```
+
+Sous PowerShell :
+```powershell
+cd server
+$env:JWT_SECRET = "dev-super-secret-key-at-least-32-chars-long"
 npm run dev
 ```
-Le serveur Express + Socket.IO démarre sur `http://localhost:3000` (endpoint `/socket.io`).
+
+Comptes de démonstration disponibles (mots de passe hachés en `scrypt`) :
+- `alice` / `alice123` (rôle `staff` — accès aux 4 salons dont `staff`)
+- `bob` / `bob123` (utilisateur standard — salons `general`, `tech`, `random`)
+- `carol` / `carol123` (utilisateur standard — salons `general`, `tech`, `random`)
 
 ### 2. Démarrer le client Vue / Vite (Port 5173)
 ```bash
@@ -22,35 +35,40 @@ cd client
 npm install
 npm run dev
 ```
-L'application client est accessible sur `http://localhost:5173`. Le proxy de développement Vite redirige `/socket.io` vers `http://localhost:3000` avec `ws: true`.
+L'application client est accessible sur `http://localhost:5173` (proxy Vite vers `/api` et `/socket.io` avec `ws: true`).
 
-### 3. Lancer la vérification automatisée (serveur démarré)
-```bash
-STAGE=3 node scripts/check-v2.js
-```
-Ou sous PowerShell :
+### 3. Lancer les scripts de vérification automatisés (serveur démarré)
+Vérification `v2.5` (authentification JWT et contrôle d'origine) :
 ```powershell
-$env:STAGE="3"; node scripts/check-v2.js
+$env:JWT_SECRET = "dev-super-secret-key-at-least-32-chars-long"
+node scripts/check-v2.5.js
+```
+
+Vérification complète `v3` (avec `HISTORY_SIZE=10` côté serveur et client de test) :
+```powershell
+$env:JWT_SECRET = "dev-super-secret-key-at-least-32-chars-long"
+$env:HISTORY_SIZE = "10"
+$env:STAGE = "4"
+node scripts/check-v3.js
 ```
 
 ---
 
-## Fonctionnalités de la v2 (Séances 5 & 6)
+## Fonctionnalités de la v3 (Séances 7 & 8)
 
-- **Connexion Socket.IO identifiée** : validation du nom d'utilisateur au handshake via le middleware `io.use()` (`socket.handshake.auth.author`), stocké dans `socket.data.author` sans message d'introduction séparé. Une seule connexion Socket.IO par onglet via le composable `useSocket`.
-- **Salons de discussion multiples** : quatre salons fixes (`general`, `tech`, `random`, `staff`) que l'utilisateur peut rejoindre (`room:join`) et quitter (`room:leave`), avec réception de l'historique (50 derniers messages) et de la liste des présents à l'entrée.
-- **Accusés de réception** : chaque envoi (`message:send`) retourne `{ ok: true, message }` ou `{ ok: false, error }` avec délai maximal de 5 s côté client ; en cas de refus, de coupure ou d'absence de réponse, l'erreur s'affiche et le texte saisi est conservé.
-- **Reconnexion automatique** : après redémarrage du serveur ou coupure réseau, le client se reconnecte automatiquement et rejoint de nouveau ses salons ouverts.
-- **Présence dédoublonnée multi-onglets** : un utilisateur connecté dans plusieurs onglets n'apparaît qu'une seule fois dans les présents et ne disparaît qu'à la fermeture de son dernier onglet (géré via `disconnecting`).
-- **Indicateur « en train d'écrire »** : émis en mode `volatile`, limité à au plus un événement toutes les 2 secondes, effacé automatiquement à l'arrêt de frappe, à l'envoi ou à la déconnexion, et diffusé uniquement aux autres membres du salon.
-- **Accessibilité (`aria-live`)** : deux régions persistantes dès le chargement annoncent l'état de connexion, les nouveaux messages des autres utilisateurs, les arrivées/départs et les erreurs, sans jamais annoncer la saisie en cours ni les propres messages de l'utilisateur.
+- **Authentification JWT & Origine (`v2.5`)** : route `POST /api/login` avec mots de passe hachés `scrypt`, jeton `HS256` vérifié dans `io.use()`, refus de démarrage sans `JWT_SECRET`, contrôle d'origine en liste blanche (`allowRequest` + `cors`), jeton conservé en mémoire côté client et passé par fonction `auth: (cb) => ...`.
+- **Autorisation par salon** : décision centralisée dans `server/src/rooms.js` (refus par défaut) ; un utilisateur sans rôle `staff` ne voit ni ne peut rejoindre le salon `staff`.
+- **Validation stricte & Limitation de débit** : schémas **Zod** sur chaque événement entrant sans fuite de détail interne, *token bucket* par utilisateur (tous onglets confondus) appliqué avant validation et purgé périodiquement, limite de connexions simultanées par utilisateur.
+- **Reprise après coupure & Idempotence** : rattrapage ordonné des messages manqués via `afterId` et `serverInstanceId` dans `room:join`, détection de trou (`HISTORY_SIZE`) et de redémarrage serveur, dédoublonnage des renvois grâce à `clientId`.
+- **Note partagée par salon** : édition collaborative avec contrôle de concurrence optimiste (`baseVersion`), détection des conflits (`VERSION_CONFLICT`) sans écraser le brouillon local, choix entre reprendre la version du serveur ou appliquer son texte par-dessus.
+- **Accessibilité (`aria-live`)** : annonces polies pour l'état de connexion, les messages entrants d'autres utilisateurs, les arrivées/départs, les messages récupérés et les mises à jour de note ; annonces assertives pour les erreurs ; aucune annonce à chaque frappe.
 
 ---
 
 ## Documentation du projet
 
-- Conception des événements et salons Socket.IO : [`docs/evenements-socketio.md`](docs/evenements-socketio.md)
-- Choix technologiques et bilans v0 / v1 / v2 : [`docs/choix-technologiques.md`](docs/choix-technologiques.md)
-- Notes de sécurité v2 (préparation séance 7) : [`docs/notes-v2.md`](docs/notes-v2.md)
-- Spécification historique WebSocket v1 : [`docs/protocole-messages.md`](docs/protocole-messages.md)
-- Notes d'implémentation v1 : [`docs/notes-v1.md`](docs/notes-v1.md)
+- Analyse des menaces et suivi de sécurité : [`docs/menaces.md`](docs/menaces.md)
+- Conception et contrat Socket.IO (v2 / v2.5 / v3) : [`docs/evenements-socketio.md`](docs/evenements-socketio.md)
+- Préparation Séance 9 (état mémoire & multi-instances) : [`docs/notes-v3.md`](docs/notes-v3.md)
+- Choix technologiques : [`docs/choix-technologiques.md`](docs/choix-technologiques.md)
+- Notes de sécurité v2 : [`docs/notes-v2.md`](docs/notes-v2.md)

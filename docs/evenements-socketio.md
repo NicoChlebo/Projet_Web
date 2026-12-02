@@ -227,4 +227,41 @@ Lors de l'implémentation de la v2 (Séance 6), le contrat défini ci-dessus a �
 - **Handshake Socket.IO** : le client transmet `{ token }` via une fonction `auth: (cb) => cb({ token: currentToken() })`. Codes d'erreur `connect_error` renvoyés par `io.use()` : `missing_token`, `token_expired`, `invalid_token`.
 - **Contrôle d'origine** : liste blanche `ALLOWED_ORIGINS` (défaut `http://localhost:5173,http://127.0.0.1:5173`) vérifiée via `allowRequest` (couvre WebSocket et long polling) et `cors`.
 
+---
+
+## 11. Évolutions de la version v3 (Séance 8)
+
+### 11.1. Autorisation, validation et débit
+- **Filtrage `rooms:list`** : le serveur envoie `{ rooms: string[], serverInstanceId: string }` contenant uniquement les salons autorisés pour les rôles du jeton (`staff` masqué pour les comptes sans rôle `staff`).
+- **Ordre de traitement** dans chaque gestionnaire : **1. Limitation de débit** (par `user.id`, tous onglets confondus) $\rightarrow$ **2. Validation Zod** (utilisation exclusive de `parsed.data`, zéro détail interne exposé) $\rightarrow$ **3. Autorisation et appartenance au salon** (`authorizeRoomAccess` + `socket.rooms.has`).
+- **Nouveaux codes d'erreur** :
+  - `FORBIDDEN` : accès interdit à un salon réservé (`staff` sans rôle).
+  - `RATE_LIMITED` : débit dépassé ; après `RATE_LIMIT_MAX_VIOLATIONS` violations (défaut `10`), le serveur force `socket.disconnect(true)`.
+  - `too_many_connections` *(connect_error)* : nombre maximal de connexions simultanées par utilisateur atteint (`MAX_CONNECTIONS_PER_USER`, défaut `5`).
+
+### 11.2. Reprise après coupure et idempotence
+- **`room:join`** accepte les champs facultatifs `{ room, afterId?, serverInstanceId? }` et retourne :
+  ```json
+  {
+    "ok": true,
+    "room": "general",
+    "serverInstanceId": "<uuid>",
+    "history": [],
+    "resynced": false,
+    "truncated": false,
+    "users": ["alice"],
+    "note": { "room": "general", "version": 0, "text": "", "updatedBy": null, "updatedAt": null }
+  }
+  ```
+  - Si `afterId` est fourni et qu'aucun message n'a été évincé (et même `serverInstanceId`), `history` ne contient que les messages d'identifiant `> afterId` (`resynced: false`).
+  - Si des messages ont été évincés (trou > `HISTORY_SIZE`) ou si le serveur a redémarré (`serverInstanceId` différent ou `afterId > lastId`), le serveur renvoie l'historique courant avec `resynced: true, truncated: true`.
+- **`message:send`** accepte `{ room, text, clientId? }` : si le même `(userId, room, clientId)` est renvoyé, le serveur retourne `{ ok: true, message, deduplicated: true }` sans republier ni rediffuser `message:new`.
+
+### 11.3. Note partagée par salon
+| Événement | Sens | Cible | Charge utile | Accusé (`ack`) |
+| :--- | :--- | :--- | :--- | :--- |
+| `note:update` | C $\rightarrow$ S | — (traité par le serveur) | `{ room: string, baseVersion: number, text: string }` | `{ ok: true, note }` ou `{ ok: false, error: { code: 'VERSION_CONFLICT', message }, currentNote }` |
+| `note:updated` | S $\rightarrow$ C | Salon (`io.to('room:' + room)`) | `{ room, version, text, updatedBy, updatedAt }` | Non |
+
+
 
