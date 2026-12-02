@@ -12,6 +12,7 @@ const app = express();
 const server = http.createServer(app);
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_HISTORY = 50;
+const TYPING_TIMEOUT_MS = 3500;
 
 const io = new Server(server, {
   maxHttpBufferSize: 16 * 1024,
@@ -19,6 +20,7 @@ const io = new Server(server, {
 
 let nextId = 1;
 const histories = new Map(ALLOWED_ROOMS.map((room) => [room, []]));
+const typingByRoom = new Map(ALLOWED_ROOMS.map((room) => [room, new Map()]));
 
 function roomChannel(room) {
   return `room:${room}`;
@@ -43,6 +45,37 @@ function getRoomUsers(room, excludeSocketId = null) {
   return Array.from(users).sort();
 }
 
+function getTypingUsers(room) {
+  const roomMap = typingByRoom.get(room);
+  if (!roomMap) {
+    return [];
+  }
+  const users = new Set();
+  for (const entry of roomMap.values()) {
+    users.add(entry.author);
+  }
+  return Array.from(users).sort();
+}
+
+function clearTyping(room, socket, shouldBroadcast = true) {
+  const roomMap = typingByRoom.get(room);
+  if (!roomMap) {
+    return;
+  }
+  const existing = roomMap.get(socket.id);
+  if (!existing) {
+    return;
+  }
+  clearTimeout(existing.timer);
+  roomMap.delete(socket.id);
+  if (shouldBroadcast) {
+    socket.to(roomChannel(room)).volatile.emit('typing:update', {
+      room,
+      users: getTypingUsers(room),
+    });
+  }
+}
+
 io.use((socket, next) => {
   const res = validateAuthor(socket.handshake.auth?.author);
   if (!res.valid) {
@@ -65,10 +98,12 @@ io.on('connection', (socket) => {
         return reply({ ok: false, error: roomRes.error });
       }
       const { room } = roomRes;
-      socket.join(roomChannel(room));
+      const channel = roomChannel(room);
+      socket.join(channel);
       const history = histories.get(room) || [];
       const users = getRoomUsers(room);
       reply({ ok: true, room, history, users });
+      io.to(channel).emit('presence:update', { room, users });
     } catch {
       reply({
         ok: false,
@@ -95,8 +130,11 @@ io.on('connection', (socket) => {
           },
         });
       }
+      clearTyping(room, socket, true);
       socket.leave(channel);
+      const users = getRoomUsers(room);
       reply({ ok: true, room });
+      io.to(channel).emit('presence:update', { room, users });
     } catch {
       reply({
         ok: false,
@@ -127,6 +165,7 @@ io.on('connection', (socket) => {
       if (!textRes.valid) {
         return reply({ ok: false, error: textRes.error });
       }
+      clearTyping(room, socket, true);
       const message = {
         id: nextId++,
         room,
@@ -146,6 +185,64 @@ io.on('connection', (socket) => {
         ok: false,
         error: { code: 'INTERNAL_ERROR', message: 'Erreur interne du serveur.' },
       });
+    }
+  });
+
+  socket.on('typing:start', (payload) => {
+    try {
+      const roomRes = validateRoom(payload?.room);
+      if (!roomRes.valid) {
+        return;
+      }
+      const { room } = roomRes;
+      const channel = roomChannel(room);
+      if (!socket.rooms.has(channel)) {
+        return;
+      }
+      const roomMap = typingByRoom.get(room);
+      const existing = roomMap.get(socket.id);
+      if (existing) {
+        clearTimeout(existing.timer);
+      }
+      const timer = setTimeout(() => {
+        roomMap.delete(socket.id);
+        io.to(channel).volatile.emit('typing:update', {
+          room,
+          users: getTypingUsers(room),
+        });
+      }, TYPING_TIMEOUT_MS);
+      roomMap.set(socket.id, { author, timer });
+      socket.to(channel).volatile.emit('typing:update', {
+        room,
+        users: getTypingUsers(room),
+      });
+    } catch {}
+  });
+
+  socket.on('typing:stop', (payload) => {
+    try {
+      const roomRes = validateRoom(payload?.room);
+      if (!roomRes.valid) {
+        return;
+      }
+      const { room } = roomRes;
+      const channel = roomChannel(room);
+      if (!socket.rooms.has(channel)) {
+        return;
+      }
+      clearTyping(room, socket, true);
+    } catch {}
+  });
+
+  socket.on('disconnecting', () => {
+    for (const channel of socket.rooms) {
+      if (!channel.startsWith('room:')) {
+        continue;
+      }
+      const room = channel.slice(5);
+      clearTyping(room, socket, true);
+      const users = getRoomUsers(room, socket.id);
+      socket.to(channel).emit('presence:update', { room, users });
     }
   });
 });

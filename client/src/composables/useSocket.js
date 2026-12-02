@@ -2,6 +2,8 @@ import { ref, reactive, onUnmounted } from 'vue';
 import { io } from 'socket.io-client';
 
 const DEFAULT_ROOMS = ['general', 'tech', 'random', 'staff'];
+const TYPING_THROTTLE_MS = 2000;
+const TYPING_IDLE_STOP_MS = 2500;
 
 export function useSocket() {
   const status = ref('disconnected');
@@ -12,12 +14,23 @@ export function useSocket() {
   const joinedRooms = ref([]);
   const activeRoom = ref('');
   const messagesByRoom = reactive({});
+  const presenceByRoom = reactive({});
+  const typingByRoom = reactive({});
 
   let socket = null;
+  let lastTypingSentAt = 0;
+  let typingRoom = '';
+  let typingIdleTimer = null;
 
   function ensureRoomState(room) {
     if (!messagesByRoom[room]) {
       messagesByRoom[room] = [];
+    }
+    if (!presenceByRoom[room]) {
+      presenceByRoom[room] = [];
+    }
+    if (!typingByRoom[room]) {
+      typingByRoom[room] = [];
     }
   }
 
@@ -27,6 +40,18 @@ export function useSocket() {
     if (!list.some((m) => m.id === message.id)) {
       list.push(message);
     }
+  }
+
+  function clearLocalTypingState(emitStop = true) {
+    if (typingIdleTimer) {
+      clearTimeout(typingIdleTimer);
+      typingIdleTimer = null;
+    }
+    if (emitStop && typingRoom && socket && socket.connected) {
+      socket.volatile.emit('typing:stop', { room: typingRoom });
+    }
+    typingRoom = '';
+    lastTypingSentAt = 0;
   }
 
   function ensureSocket() {
@@ -59,6 +84,7 @@ export function useSocket() {
     socket.on('disconnect', (reason) => {
       status.value = 'disconnected';
       disconnectReason.value = reason;
+      clearLocalTypingState(false);
     });
 
     socket.on('connect_error', (err) => {
@@ -88,6 +114,20 @@ export function useSocket() {
       }
     });
 
+    socket.on('presence:update', (payload) => {
+      if (payload?.room && Array.isArray(payload.users)) {
+        ensureRoomState(payload.room);
+        presenceByRoom[payload.room] = payload.users;
+      }
+    });
+
+    socket.on('typing:update', (payload) => {
+      if (payload?.room && Array.isArray(payload.users)) {
+        ensureRoomState(payload.room);
+        typingByRoom[payload.room] = payload.users.filter((u) => u !== currentUser.value);
+      }
+    });
+
     return socket;
   }
 
@@ -106,6 +146,7 @@ export function useSocket() {
   }
 
   function disconnect() {
+    clearLocalTypingState(true);
     if (socket) {
       socket.disconnect();
       status.value = 'disconnected';
@@ -129,10 +170,14 @@ export function useSocket() {
       }
       ensureRoomState(room);
       messagesByRoom[room] = Array.isArray(response.history) ? [...response.history] : [];
+      presenceByRoom[room] = Array.isArray(response.users) ? [...response.users] : [];
       if (!joinedRooms.value.includes(room)) {
         joinedRooms.value.push(room);
       }
       if (setActive) {
+        if (typingRoom && typingRoom !== room) {
+          clearLocalTypingState(true);
+        }
         activeRoom.value = room;
       }
       return response;
@@ -147,6 +192,9 @@ export function useSocket() {
       error.value = 'Impossible de quitter un salon hors ligne.';
       return { ok: false, error: { code: 'OFFLINE', message: error.value } };
     }
+    if (typingRoom === room) {
+      clearLocalTypingState(true);
+    }
     error.value = '';
     try {
       const response = await socket.timeout(5000).emitWithAck('room:leave', { room });
@@ -155,6 +203,8 @@ export function useSocket() {
         return response;
       }
       joinedRooms.value = joinedRooms.value.filter((r) => r !== room);
+      presenceByRoom[room] = [];
+      typingByRoom[room] = [];
       if (activeRoom.value === room) {
         activeRoom.value = joinedRooms.value[0] || '';
       }
@@ -170,6 +220,7 @@ export function useSocket() {
       error.value = 'Envoi impossible : connexion perdue. Votre texte est conservé.';
       return { ok: false, error: { code: 'OFFLINE', message: error.value } };
     }
+    clearLocalTypingState(true);
     error.value = '';
     try {
       const response = await socket
@@ -189,7 +240,33 @@ export function useSocket() {
     }
   }
 
+  function notifyTyping(room) {
+    if (!socket || !socket.connected || !room) {
+      return;
+    }
+    if (typingRoom && typingRoom !== room) {
+      clearLocalTypingState(true);
+    }
+    const now = Date.now();
+    if (now - lastTypingSentAt >= TYPING_THROTTLE_MS) {
+      socket.volatile.emit('typing:start', { room });
+      lastTypingSentAt = now;
+      typingRoom = room;
+    }
+    if (typingIdleTimer) {
+      clearTimeout(typingIdleTimer);
+    }
+    typingIdleTimer = setTimeout(() => {
+      clearLocalTypingState(true);
+    }, TYPING_IDLE_STOP_MS);
+  }
+
+  function stopTyping() {
+    clearLocalTypingState(true);
+  }
+
   onUnmounted(() => {
+    clearLocalTypingState(true);
     if (socket) {
       socket.removeAllListeners();
       socket.disconnect();
@@ -206,10 +283,14 @@ export function useSocket() {
     joinedRooms,
     activeRoom,
     messagesByRoom,
+    presenceByRoom,
+    typingByRoom,
     connect,
     disconnect,
     joinRoom,
     leaveRoom,
     sendMessage,
+    notifyTyping,
+    stopTyping,
   };
 }

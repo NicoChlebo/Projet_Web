@@ -11,11 +11,15 @@ const {
   joinedRooms,
   activeRoom,
   messagesByRoom,
+  presenceByRoom,
+  typingByRoom,
   connect,
   disconnect,
   joinRoom,
   leaveRoom,
   sendMessage,
+  notifyTyping,
+  stopTyping,
 } = useSocket();
 
 const username = ref('alice');
@@ -26,6 +30,23 @@ const isConnected = computed(() => status.value === 'connected');
 const activeMessages = computed(() =>
   activeRoom.value ? messagesByRoom[activeRoom.value] || [] : []
 );
+const activePresence = computed(() =>
+  activeRoom.value ? presenceByRoom[activeRoom.value] || [] : []
+);
+const activeTypingUsers = computed(() =>
+  activeRoom.value ? typingByRoom[activeRoom.value] || [] : []
+);
+
+const typingLabel = computed(() => {
+  const users = activeTypingUsers.value;
+  if (users.length === 0) {
+    return '';
+  }
+  if (users.length === 1) {
+    return `${users[0]} écrit…`;
+  }
+  return `${users.join(', ')} écrivent…`;
+});
 
 const statusLabel = computed(() => {
   if (status.value === 'connected') {
@@ -60,6 +81,7 @@ async function handleSelectRoom(room) {
   if (!isConnected.value) {
     return;
   }
+  stopTyping();
   if (joinedRooms.value.includes(room)) {
     activeRoom.value = room;
   } else {
@@ -69,6 +91,17 @@ async function handleSelectRoom(room) {
 
 async function handleLeaveRoom(room) {
   await leaveRoom(room);
+}
+
+function handleMessageInput() {
+  if (!activeRoom.value || !isConnected.value) {
+    return;
+  }
+  if (messageText.value.trim().length > 0) {
+    notifyTyping(activeRoom.value);
+  } else {
+    stopTyping();
+  }
 }
 
 async function handleSendMessage() {
@@ -146,6 +179,17 @@ async function handleSendMessage() {
             </li>
           </ul>
         </section>
+
+        <section class="panel">
+          <h2>Présents ({{ activePresence.length }})</h2>
+          <div v-if="!activeRoom" class="empty-side">Aucun salon actif</div>
+          <ul v-else-if="activePresence.length > 0" class="presence-list">
+            <li v-for="user in activePresence" :key="user" class="presence-item">
+              {{ user }}
+            </li>
+          </ul>
+          <div v-else class="empty-side">Personne pour le moment</div>
+        </section>
       </aside>
 
       <section class="chat-panel">
@@ -172,6 +216,10 @@ async function handleSendMessage() {
           </div>
         </div>
 
+        <div class="typing-indicator">
+          {{ typingLabel }}
+        </div>
+
         <form class="message-form" @submit.prevent="handleSendMessage">
           <div class="form-row">
             <label for="message-input">Message :</label>
@@ -181,6 +229,7 @@ async function handleSendMessage() {
               type="text"
               placeholder="Votre message..."
               :disabled="!activeRoom || isSending"
+              @input="handleMessageInput"
             />
             <button type="submit" :disabled="!activeRoom || isSending">
               {{ isSending ? 'Envoi en cours...' : 'Envoyer' }}
@@ -314,7 +363,8 @@ async function handleSendMessage() {
   padding-bottom: 0.35rem;
 }
 
-.room-list {
+.room-list,
+.presence-list {
   list-style: none;
   padding: 0;
   margin: 0;
@@ -367,6 +417,17 @@ async function handleSendMessage() {
   cursor: pointer;
 }
 
+.presence-item {
+  font-size: 0.9rem;
+  padding: 0.2rem 0.3rem;
+}
+
+.empty-side {
+  font-size: 0.85rem;
+  color: #777;
+  font-style: italic;
+}
+
 .chat-panel {
   display: flex;
   flex-direction: column;
@@ -390,7 +451,7 @@ async function handleSendMessage() {
   border: 1px solid #eee;
   border-radius: 4px;
   padding: 0.75rem;
-  margin-bottom: 0.75rem;
+  margin-bottom: 0.4rem;
   background: #fcfcfc;
 }
 
@@ -415,6 +476,14 @@ async function handleSendMessage() {
 
 .message-text {
   word-break: break-word;
+}
+
+.typing-indicator {
+  min-height: 1.25rem;
+  font-size: 0.85rem;
+  color: #666;
+  font-style: italic;
+  margin-bottom: 0.4rem;
 }
 
 .message-form {
