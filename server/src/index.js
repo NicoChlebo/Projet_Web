@@ -1,17 +1,47 @@
 import express from 'express';
 import http from 'node:http';
 import { Server } from 'socket.io';
-import { ALLOWED_ROOMS, validateAuthor, validateTextMessage } from './validation.js';
+import {
+  ALLOWED_ROOMS,
+  validateAuthor,
+  validateRoom,
+  validateTextMessage,
+} from './validation.js';
 
 const app = express();
 const server = http.createServer(app);
 const PORT = Number(process.env.PORT) || 3000;
+const MAX_HISTORY = 50;
 
 const io = new Server(server, {
   maxHttpBufferSize: 16 * 1024,
 });
 
 let nextId = 1;
+const histories = new Map(ALLOWED_ROOMS.map((room) => [room, []]));
+
+function roomChannel(room) {
+  return `room:${room}`;
+}
+
+function getRoomUsers(room, excludeSocketId = null) {
+  const channel = roomChannel(room);
+  const socketIds = io.sockets.adapter.rooms.get(channel);
+  if (!socketIds) {
+    return [];
+  }
+  const users = new Set();
+  for (const id of socketIds) {
+    if (id === excludeSocketId) {
+      continue;
+    }
+    const clientSocket = io.sockets.sockets.get(id);
+    if (clientSocket?.data?.author) {
+      users.add(clientSocket.data.author);
+    }
+  }
+  return Array.from(users).sort();
+}
 
 io.use((socket, next) => {
   const res = validateAuthor(socket.handshake.auth?.author);
@@ -27,21 +57,90 @@ io.on('connection', (socket) => {
   socket.join(`user:${author}`);
   socket.emit('rooms:list', { rooms: ALLOWED_ROOMS });
 
+  socket.on('room:join', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      const roomRes = validateRoom(payload?.room);
+      if (!roomRes.valid) {
+        return reply({ ok: false, error: roomRes.error });
+      }
+      const { room } = roomRes;
+      socket.join(roomChannel(room));
+      const history = histories.get(room) || [];
+      const users = getRoomUsers(room);
+      reply({ ok: true, room, history, users });
+    } catch {
+      reply({
+        ok: false,
+        error: { code: 'INTERNAL_ERROR', message: 'Erreur interne du serveur.' },
+      });
+    }
+  });
+
+  socket.on('room:leave', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      const roomRes = validateRoom(payload?.room);
+      if (!roomRes.valid) {
+        return reply({ ok: false, error: roomRes.error });
+      }
+      const { room } = roomRes;
+      const channel = roomChannel(room);
+      if (!socket.rooms.has(channel)) {
+        return reply({
+          ok: false,
+          error: {
+            code: 'NOT_IN_ROOM',
+            message: "Vous n'êtes pas membre de ce salon.",
+          },
+        });
+      }
+      socket.leave(channel);
+      reply({ ok: true, room });
+    } catch {
+      reply({
+        ok: false,
+        error: { code: 'INTERNAL_ERROR', message: 'Erreur interne du serveur.' },
+      });
+    }
+  });
+
   socket.on('message:send', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
+      const roomRes = validateRoom(payload?.room);
+      if (!roomRes.valid) {
+        return reply({ ok: false, error: roomRes.error });
+      }
+      const { room } = roomRes;
+      const channel = roomChannel(room);
+      if (!socket.rooms.has(channel)) {
+        return reply({
+          ok: false,
+          error: {
+            code: 'NOT_IN_ROOM',
+            message: "Vous devez rejoindre le salon avant d'y envoyer un message.",
+          },
+        });
+      }
       const textRes = validateTextMessage(payload?.text);
       if (!textRes.valid) {
         return reply({ ok: false, error: textRes.error });
       }
       const message = {
         id: nextId++,
+        room,
         author,
         text: textRes.text,
         at: new Date().toISOString(),
       };
+      const roomHistory = histories.get(room);
+      roomHistory.push(message);
+      if (roomHistory.length > MAX_HISTORY) {
+        roomHistory.shift();
+      }
       reply({ ok: true, message });
-      io.emit('message:new', message);
+      io.to(channel).emit('message:new', message);
     } catch {
       reply({
         ok: false,

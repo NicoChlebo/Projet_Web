@@ -7,9 +7,14 @@ const {
   disconnectReason,
   error,
   currentUser,
-  messages,
+  availableRooms,
+  joinedRooms,
+  activeRoom,
+  messagesByRoom,
   connect,
   disconnect,
+  joinRoom,
+  leaveRoom,
   sendMessage,
 } = useSocket();
 
@@ -18,6 +23,9 @@ const messageText = ref('');
 const isSending = ref(false);
 
 const isConnected = computed(() => status.value === 'connected');
+const activeMessages = computed(() =>
+  activeRoom.value ? messagesByRoom[activeRoom.value] || [] : []
+);
 
 const statusLabel = computed(() => {
   if (status.value === 'connected') {
@@ -48,12 +56,27 @@ function handleConnect() {
   connect(username.value);
 }
 
+async function handleSelectRoom(room) {
+  if (!isConnected.value) {
+    return;
+  }
+  if (joinedRooms.value.includes(room)) {
+    activeRoom.value = room;
+  } else {
+    await joinRoom(room, true);
+  }
+}
+
+async function handleLeaveRoom(room) {
+  await leaveRoom(room);
+}
+
 async function handleSendMessage() {
-  if (isSending.value) {
+  if (isSending.value || !activeRoom.value) {
     return;
   }
   isSending.value = true;
-  const res = await sendMessage(messageText.value);
+  const res = await sendMessage(activeRoom.value, messageText.value);
   if (res?.ok) {
     messageText.value = '';
   }
@@ -62,9 +85,9 @@ async function handleSendMessage() {
 </script>
 
 <template>
-  <div class="chat-container">
-    <header class="chat-header">
-      <h1>Salon temps réel (v2 - Socket.IO)</h1>
+  <div class="app-shell">
+    <header class="app-header">
+      <h1>Salon temps réel (v2)</h1>
       <div class="status-badge" :class="statusClass">
         État : <strong>{{ statusLabel }}</strong>
       </div>
@@ -93,57 +116,103 @@ async function handleSendMessage() {
       {{ error }}
     </div>
 
-    <section class="messages-list">
-      <div v-if="messages.length === 0" class="empty-state">
-        Aucun message pour le moment.
-      </div>
-      <div v-for="msg in messages" :key="msg.id" class="message-item">
-        <span class="message-meta">
-          <strong>#{{ msg.id }}</strong> [{{ new Date(msg.at).toLocaleTimeString() }}] <em>{{ msg.author }}</em> :
-        </span>
-        <span class="message-text">{{ msg.text }}</span>
-      </div>
-    </section>
+    <div class="workspace">
+      <aside class="sidebar">
+        <section class="panel">
+          <h2>Salons</h2>
+          <ul class="room-list">
+            <li v-for="room in availableRooms" :key="room" class="room-row">
+              <button
+                type="button"
+                class="room-btn"
+                :class="{
+                  active: activeRoom === room,
+                  joined: joinedRooms.includes(room),
+                }"
+                :disabled="!isConnected"
+                @click="handleSelectRoom(room)"
+              >
+                <span class="room-marker">{{ activeRoom === room ? '●' : '○' }}</span>
+                <span>{{ room }}</span>
+              </button>
+              <button
+                v-if="isConnected && joinedRooms.includes(room)"
+                type="button"
+                class="leave-btn"
+                @click="handleLeaveRoom(room)"
+              >
+                Quitter
+              </button>
+            </li>
+          </ul>
+        </section>
+      </aside>
 
-    <form class="message-form" @submit.prevent="handleSendMessage">
-      <div class="form-row">
-        <label for="message-input">Message :</label>
-        <input
-          id="message-input"
-          v-model="messageText"
-          type="text"
-          placeholder="Tapez votre message..."
-          :disabled="isSending"
-        />
-        <button type="submit" :disabled="isSending">
-          {{ isSending ? 'Envoi...' : 'Envoyer' }}
-        </button>
-      </div>
-    </form>
+      <section class="chat-panel">
+        <div class="room-header">
+          <h2>
+            {{ activeRoom ? `Salon : ${activeRoom}` : 'Aucun salon sélectionné' }}
+          </h2>
+        </div>
+
+        <div class="messages-list">
+          <div v-if="!activeRoom" class="empty-state">
+            Connectez-vous et sélectionnez un salon pour discuter.
+          </div>
+          <div v-else-if="activeMessages.length === 0" class="empty-state">
+            Aucun message dans ce salon.
+          </div>
+          <div v-for="msg in activeMessages" :key="msg.id" class="message-item">
+            <span class="message-meta">
+              <strong>#{{ msg.id }}</strong>
+              [{{ new Date(msg.at).toLocaleTimeString() }}]
+              <em>{{ msg.author }}</em> :
+            </span>
+            <span class="message-text">{{ msg.text }}</span>
+          </div>
+        </div>
+
+        <form class="message-form" @submit.prevent="handleSendMessage">
+          <div class="form-row">
+            <label for="message-input">Message :</label>
+            <input
+              id="message-input"
+              v-model="messageText"
+              type="text"
+              placeholder="Votre message..."
+              :disabled="!activeRoom || isSending"
+            />
+            <button type="submit" :disabled="!activeRoom || isSending">
+              {{ isSending ? 'Envoi en cours...' : 'Envoyer' }}
+            </button>
+          </div>
+        </form>
+      </section>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.chat-container {
-  max-width: 700px;
-  margin: 2rem auto;
+.app-shell {
+  max-width: 920px;
+  margin: 1.5rem auto;
   font-family: system-ui, -apple-system, sans-serif;
   border: 1px solid #ccc;
   border-radius: 8px;
-  padding: 1.5rem;
+  padding: 1.25rem;
   background-color: #fafafa;
 }
 
-.chat-header {
+.app-header {
   display: flex;
   justify-content: space-between;
   align-items: center;
   border-bottom: 2px solid #ddd;
-  padding-bottom: 1rem;
+  padding-bottom: 0.75rem;
   margin-bottom: 1rem;
 }
 
-.chat-header h1 {
+.app-header h1 {
   font-size: 1.3rem;
   margin: 0;
 }
@@ -214,38 +283,134 @@ async function handleSendMessage() {
 .error-banner {
   background-color: #f8d7da;
   color: #721c24;
-  padding: 0.5rem;
+  padding: 0.6rem 0.8rem;
   border-radius: 4px;
   margin-bottom: 1rem;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  gap: 1rem;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.panel {
+  background: #fff;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 0.75rem;
+}
+
+.panel h2 {
+  font-size: 0.95rem;
+  margin: 0 0 0.5rem 0;
+  border-bottom: 1px solid #eee;
+  padding-bottom: 0.35rem;
+}
+
+.room-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.room-row {
+  display: flex;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.room-btn {
+  flex: 1;
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  text-align: left;
+  padding: 0.4rem 0.55rem;
+  background: #f5f5f5;
+  border: 1px solid #ddd;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.room-btn.joined {
+  border-color: #8ab4f8;
+}
+
+.room-btn.active {
+  background: #e3f2fd;
+  border-color: #0066cc;
+  font-weight: 600;
+}
+
+.room-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.leave-btn {
+  padding: 0.35rem 0.5rem;
+  font-size: 0.75rem;
+  background: #fff;
+  color: #a71d2a;
+  border: 1px solid #e0a0a7;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.chat-panel {
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid #ddd;
+  border-radius: 6px;
+  padding: 0.75rem;
+}
+
+.room-header h2 {
+  font-size: 1rem;
+  margin: 0 0 0.75rem 0;
+  border-bottom: 1px solid #eee;
+  padding-bottom: 0.4rem;
 }
 
 .messages-list {
-  min-height: 250px;
+  min-height: 280px;
   max-height: 400px;
   overflow-y: auto;
-  background: #fff;
-  border: 1px solid #ddd;
+  border: 1px solid #eee;
   border-radius: 4px;
-  padding: 1rem;
-  margin-bottom: 1rem;
+  padding: 0.75rem;
+  margin-bottom: 0.75rem;
+  background: #fcfcfc;
 }
 
 .empty-state {
-  color: #888;
+  color: #777;
   font-style: italic;
   text-align: center;
   margin-top: 2rem;
 }
 
 .message-item {
-  margin-bottom: 0.5rem;
-  padding: 0.25rem 0;
-  border-bottom: 1px solid #f0f0f0;
+  margin-bottom: 0.45rem;
+  padding: 0.2rem 0;
+  border-bottom: 1px solid #f2f2f2;
 }
 
 .message-meta {
   color: #555;
-  margin-right: 0.5rem;
+  margin-right: 0.4rem;
+  font-size: 0.9rem;
 }
 
 .message-text {
@@ -255,7 +420,6 @@ async function handleSendMessage() {
 .message-form {
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
 }
 
 .form-row {
@@ -265,8 +429,8 @@ async function handleSendMessage() {
 }
 
 .form-row label {
-  min-width: 70px;
   font-weight: 500;
+  font-size: 0.9rem;
 }
 
 .form-row input {
@@ -277,7 +441,7 @@ async function handleSendMessage() {
 }
 
 .form-row button {
-  padding: 0.5rem 1.2rem;
+  padding: 0.5rem 1.1rem;
   background-color: #0066cc;
   color: white;
   border: none;
