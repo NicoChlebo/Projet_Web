@@ -1,7 +1,6 @@
 import express from 'express';
 import http from 'node:http';
 import { Server } from 'socket.io';
-import { validateTextMessage } from './validation.js';
 import { verifyCredentials } from './users.js';
 import { getJwtSecret, signUserToken, verifyUserToken } from './auth.js';
 import {
@@ -10,6 +9,15 @@ import {
   authorizeRoomAccess,
   getAccessibleRooms,
 } from './rooms.js';
+import {
+  loginSchema,
+  roomJoinSchema,
+  roomLeaveSchema,
+  typingSchema,
+  parsePayload,
+  parseMessagePayload,
+} from './schemas.js';
+import { createRateLimiter, createConnectionLimiter } from './rateLimit.js';
 
 const JWT_SECRET = getJwtSecret();
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '15m';
@@ -25,6 +33,21 @@ const server = http.createServer(app);
 const PORT = Number(process.env.PORT) || 3000;
 const MAX_HISTORY = Number(process.env.HISTORY_SIZE) || 50;
 const TYPING_TIMEOUT_MS = 3500;
+const MAX_CONNECTIONS_PER_USER = Number(process.env.MAX_CONNECTIONS_PER_USER) || 5;
+
+const messageRateLimiter = createRateLimiter({
+  capacity: Number(process.env.RATE_LIMIT_CAPACITY) || 5,
+  refillPerSecond: Number(process.env.RATE_LIMIT_REFILL) || 1,
+  maxViolations: Number(process.env.RATE_LIMIT_MAX_VIOLATIONS) || 10,
+});
+
+const controlRateLimiter = createRateLimiter({
+  capacity: 20,
+  refillPerSecond: 5,
+  maxViolations: 15,
+});
+
+const connectionLimiter = createConnectionLimiter(MAX_CONNECTIONS_PER_USER);
 
 app.use(express.json({ limit: '4kb' }));
 
@@ -38,13 +61,8 @@ app.use((err, req, res, next) => {
 });
 
 app.post('/api/login', (req, res) => {
-  const { username, password } = req.body && typeof req.body === 'object' ? req.body : {};
-  if (
-    typeof username !== 'string' ||
-    typeof password !== 'string' ||
-    username.trim().length === 0 ||
-    password.length === 0
-  ) {
+  const parsed = parsePayload(loginSchema, req.body);
+  if (!parsed.ok) {
     return res.status(400).json({
       error: {
         code: 'invalid_payload',
@@ -52,6 +70,7 @@ app.post('/api/login', (req, res) => {
       },
     });
   }
+  const { username, password } = parsed.data;
   const user = verifyCredentials(username, password);
   if (!user) {
     return res.status(401).json({
@@ -138,10 +157,31 @@ function clearTyping(room, socket, shouldBroadcast = true) {
   }
 }
 
+function enforceRateLimit(limiter, userId, socket, reply) {
+  const check = limiter.consume(userId);
+  if (!check.allowed) {
+    reply({
+      ok: false,
+      error: {
+        code: 'RATE_LIMITED',
+        message: 'Trop de messages envoyés trop vite.',
+      },
+    });
+    if (check.shouldDisconnect) {
+      socket.disconnect(true);
+    }
+    return false;
+  }
+  return true;
+}
+
 io.use((socket, next) => {
   const result = verifyUserToken(socket.handshake.auth?.token, JWT_SECRET);
   if (!result.ok) {
     return next(new Error(result.error));
+  }
+  if (!connectionLimiter.tryRegister(result.user.id, socket.id)) {
+    return next(new Error('too_many_connections'));
   }
   socket.data.user = result.user;
   socket.data.author = result.user.name;
@@ -158,7 +198,14 @@ io.on('connection', (socket) => {
   socket.on('room:join', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      const access = authorizeRoomAccess(user, payload?.room);
+      if (!enforceRateLimit(controlRateLimiter, user.id, socket, reply)) {
+        return;
+      }
+      const parsed = parsePayload(roomJoinSchema, payload);
+      if (!parsed.ok) {
+        return reply({ ok: false, error: parsed.error });
+      }
+      const access = authorizeRoomAccess(user, parsed.data.room);
       if (!access.ok) {
         return reply({ ok: false, error: access.error });
       }
@@ -180,7 +227,14 @@ io.on('connection', (socket) => {
   socket.on('room:leave', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      const access = authorizeRoomAccess(user, payload?.room);
+      if (!enforceRateLimit(controlRateLimiter, user.id, socket, reply)) {
+        return;
+      }
+      const parsed = parsePayload(roomLeaveSchema, payload);
+      if (!parsed.ok) {
+        return reply({ ok: false, error: parsed.error });
+      }
+      const access = authorizeRoomAccess(user, parsed.data.room);
       if (!access.ok) {
         return reply({ ok: false, error: access.error });
       }
@@ -211,7 +265,14 @@ io.on('connection', (socket) => {
   socket.on('message:send', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     try {
-      const access = authorizeRoomAccess(user, payload?.room);
+      if (!enforceRateLimit(messageRateLimiter, user.id, socket, reply)) {
+        return;
+      }
+      const parsed = parseMessagePayload(payload);
+      if (!parsed.ok) {
+        return reply({ ok: false, error: parsed.error });
+      }
+      const access = authorizeRoomAccess(user, parsed.data.room);
       if (!access.ok) {
         return reply({ ok: false, error: access.error });
       }
@@ -226,16 +287,12 @@ io.on('connection', (socket) => {
           },
         });
       }
-      const textRes = validateTextMessage(payload?.text);
-      if (!textRes.valid) {
-        return reply({ ok: false, error: textRes.error });
-      }
       clearTyping(room, socket, true);
       const message = {
         id: nextId++,
         room,
         author,
-        text: textRes.text,
+        text: parsed.data.text,
         at: new Date().toISOString(),
       };
       const roomHistory = histories.get(room);
@@ -255,7 +312,18 @@ io.on('connection', (socket) => {
 
   socket.on('typing:start', (payload) => {
     try {
-      const access = authorizeRoomAccess(user, payload?.room);
+      const check = controlRateLimiter.consume(user.id);
+      if (!check.allowed) {
+        if (check.shouldDisconnect) {
+          socket.disconnect(true);
+        }
+        return;
+      }
+      const parsed = parsePayload(typingSchema, payload);
+      if (!parsed.ok) {
+        return;
+      }
+      const access = authorizeRoomAccess(user, parsed.data.room);
       if (!access.ok) {
         return;
       }
@@ -286,7 +354,18 @@ io.on('connection', (socket) => {
 
   socket.on('typing:stop', (payload) => {
     try {
-      const access = authorizeRoomAccess(user, payload?.room);
+      const check = controlRateLimiter.consume(user.id);
+      if (!check.allowed) {
+        if (check.shouldDisconnect) {
+          socket.disconnect(true);
+        }
+        return;
+      }
+      const parsed = parsePayload(typingSchema, payload);
+      if (!parsed.ok) {
+        return;
+      }
+      const access = authorizeRoomAccess(user, parsed.data.room);
       if (!access.ok) {
         return;
       }
@@ -310,6 +389,15 @@ io.on('connection', (socket) => {
       socket.to(channel).emit('presence:update', { room, users });
     }
   });
+
+  socket.on('disconnect', () => {
+    connectionLimiter.unregister(user.id, socket.id);
+  });
+});
+
+server.on('close', () => {
+  messageRateLimiter.stop();
+  controlRateLimiter.stop();
 });
 
 server.listen(PORT, () => {

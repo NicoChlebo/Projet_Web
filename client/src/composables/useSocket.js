@@ -119,6 +119,12 @@ export function useSocket() {
         error.value = 'Jeton invalide. Veuillez vous reconnecter.';
         return;
       }
+      if (err.message === 'too_many_connections') {
+        socket.disconnect();
+        status.value = 'error';
+        error.value = 'Trop de connexions simultanées ouvertes pour ce compte.';
+        return;
+      }
       if (err.description === 403) {
         socket.disconnect();
         status.value = 'error';
