@@ -124,3 +124,21 @@ Pour préparer les séances ultérieures, voici les interrogations majeures soul
 2. **Reprise des messages manqués perdue** : La v0 bénéficiait de l'en-tête standardisé `Last-Event-ID` permettant au serveur de rejouer le delta immédiatement. En v1, cette reprise n'est pas gérée nativement et devra être réimplémentée au niveau applicatif (prévue en séance 8).
 3. **Sémantique HTTP standard perdue** : On ne dispose plus des codes de statut HTTP classiques (201 Created, 400 Bad Request) ni des possibilités de mise en cache intermédiaire. Il a fallu définir notre propre enveloppe JSON et nos propres codes d'erreur applicatifs (`server:error`).
 
+---
+
+## 9. Bilan de la migration vers Socket.IO (v2)
+
+### Ce que Socket.IO a apporté par rapport à la v1 (`ws`) :
+1. **Suppression de la plomberie protocole** : disparition complète de l'enveloppe manuelle `{ v, type, payload }`, du dispatch manuel par conditions, de l'étape d'introduction `user:identify` / `user:welcome`, et du heartbeat manuel `ping`/`pong`.
+2. **Accusés de réception natifs avec délai** : `socket.timeout(5000).emitWithAck(...)` permet de corréler directement chaque requête (`room:join`, `room:leave`, `message:send`) avec une réponse applicative `{ ok, ... }` sans inventer d'identifiant de corrélation.
+3. **Gestion native des salons et diffusion ciblée** : `socket.join`, `socket.leave`, `io.to(channel)` (incluant l'émetteur) et `socket.to(channel)` (excluant l'émetteur) simplifient drastiquement l'isolation des salons et la diffusion de la saisie en cours.
+4. **Reconnexion automatique intégrée** : temporisation exponentielle avec aléa (*jitter*) et repli long-polling si WebSocket est bloqué.
+5. **Émission volatile (`volatile.emit`)** : parfaitement adaptée aux événements éphémères comme l'indicateur « en train d'écrire », évitant leur accumulation en tampon lors d'une coupure réseau.
+
+### Ce qui reste à la charge de l'application (non fourni par Socket.IO) :
+1. **Validation et autorisation** : contrôle strict des noms d'auteurs, des salons autorisés, de l'appartenance avant émission et de la longueur des messages.
+2. **Reconstruction d'état après reconnexion** : les salons et `socket.data` sont réinitialisés sur chaque nouvelle connexion ; le client doit ré-émettre `room:join` sur l'événement `connect`.
+3. **Logique métier multi-onglets** : dédoublonnage de la présence par utilisateur (et non par `socket.id`) et nettoyage sur `disconnecting`.
+4. **Sécurité avancée, reprise et persistance** : authentification forte, contrôle d'origine, limitation de débit, idempotence et état partagé Redis (prévus en séances 7 à 9).
+
+

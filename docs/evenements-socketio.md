@@ -198,3 +198,13 @@ Lorsqu'une connexion est coupée puis rétablie automatiquement par Socket.IO :
 - **Reprise après coupure et idempotence (séance 8)** : l'ajout des champs facultatifs `sinceId` dans `room:join` et `clientId` dans `message:send` s'intègre sans rupture dans les objets existants. L'option Socket.IO `connectionStateRecovery` offre un rattrapage partiel en mémoire sur une coupure courte, mais reste insuffisante car elle ne survit pas à un redémarrage serveur et n'est pas compatible avec l'adaptateur Redis Pub/Sub de base.
 - **Multi-instances et Redis (séance 9)** : l'historique mémoire des salons, le compteur d'IDs, l'état de saisie et les rooms locales reposent aujourd'hui sur la mémoire d'un seul processus Node.js. Avec plusieurs instances, il faudra l'adaptateur Redis (`@socket.io/redis-adapter`) pour la diffusion/présence inter-instances et un stockage Redis partagé pour l'historique et les identifiants.
 - **Espace de noms dédié `/admin`** : pourrait être ajouté ultérieurement avec son propre middleware de rôle `staff` pour diffuser les métriques temps réel (connexions actives, messages/sec) sans polluer l'espace `/`.
+
+---
+
+## 9. Retour d'implémentation (v2) et ajustements
+
+Lors de l'implémentation de la v2 (Séance 6), le contrat défini ci-dessus a été respecté intégralement avec trois précisions mineures ajoutées dans le code :
+- **Protection contre les exceptions dans les gestionnaires serveur** : chaque gestionnaire (`room:join`, `room:leave`, `message:send`) est entouré d'un bloc `try/catch` renvoyant `{ ok: false, error: { code: 'INTERNAL_ERROR', message: '...' } }` afin qu'aucune exception inattendue n'arrête le processus Node.js.
+- **Expiration de la saisie côté serveur** : lorsque le minuteur serveur de `3 500 ms` expire sans nouveau `typing:start`, la mise à jour `typing:update` est diffusée à `io.to('room:' + room)` (en mode `volatile`) pour garantir le nettoyage chez tous les membres restants.
+- **Annonces d'accessibilité (`aria-live`)** : le client expose deux régions persistantes dès le montage initial (`aria-live="polite"` pour l'état de connexion, les messages entrants d'autres utilisateurs et les arrivées/départs du salon actif ; `aria-live="assertive"` pour les erreurs). L'indicateur de saisie porte `aria-hidden="true"` afin de ne jamais saturer le lecteur d'écran.
+
